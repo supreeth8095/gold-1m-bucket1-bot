@@ -1,4 +1,4 @@
-"""Binance spot PAXGUSDT kline fetching (closed candles only)."""
+"""Binance spot PAXGUSDT kline fetching (closed candles only): 1m, 1h, 4h and 1d."""
 from __future__ import annotations
 
 import logging
@@ -8,11 +8,12 @@ import requests
 
 from .strategy import drop_unclosed
 
-log = logging.getLogger("bucket1.data")
+log = logging.getLogger("wicksniper.data")
 
-M1_BARS = 1500
+M1_BARS = 1600     # > 1440 so a 24h-old open trade can always be replayed from its entry bar
 H1_BARS = 30
 H4_BARS = 200
+D1_BARS = 220      # ~150 weekdays of Daily candles for EMA20/EMA50
 
 
 class MarketDataError(RuntimeError):
@@ -91,6 +92,8 @@ class BinanceClient:
         m1 = self.closed("1m", M1_BARS, now_ms)
         h1 = self.closed("1h", H1_BARS, now_ms)
         h4 = self.closed("4h", H4_BARS, now_ms)
-        if len(m1) < 120 or len(h1) < 25 or len(h4) < 60:
-            raise MarketDataError("Not enough closed candles: 1m=%d 1h=%d 4h=%d" % (len(m1), len(h1), len(h4)))
-        return {"m1": m1, "h1": h1, "h4": h4, "source": self.last_source}
+        d1 = self.closed("1d", D1_BARS, now_ms)
+        if len(m1) < 120 or len(h1) < 25 or len(h4) < 60 or len(d1) < 60:
+            raise MarketDataError("Not enough closed candles: 1m=%d 1h=%d 4h=%d 1d=%d"
+                                  % (len(m1), len(h1), len(h4), len(d1)))
+        return {"m1": m1, "h1": h1, "h4": h4, "d1": d1, "source": self.last_source}

@@ -1,7 +1,8 @@
 """Persistent bot state (JSON file) + in-memory copy.
 
 Render Free has an ephemeral disk: the file survives restarts of the same instance only while the
-instance lives, and is wiped on redeploy. A missing/corrupt file simply starts from a clean state.
+instance lives, and is wiped on redeploy. A missing/corrupt/older-version file starts from a clean
+v2 state (balance = ACCOUNT_BALANCE).
 """
 from __future__ import annotations
 
@@ -11,32 +12,38 @@ import os
 import tempfile
 import threading
 
-log = logging.getLogger("bucket1.state")
+log = logging.getLogger("wicksniper.state")
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 
-def empty_state() -> dict:
+def empty_state(account_balance: float = 5000.0) -> dict:
     return {
         "version": STATE_VERSION,
         "last_c2_open_ms": None,     # last closed 1M bar (c2) already evaluated -> duplicate guard
         "last_alert": {},            # "SIDE|level_hour_ms" -> c2 close ms of last base signal (cooldown)
-        "active_trade": None,
+        "active_trade": None,        # open_trade
+        "balance": float(account_balance),
+        "peak_balance": float(account_balance),
+        "closed_trades_count": 0,
+        "total_pnl_usd": 0.0,
         "last_scan": None,
         "last_signal": None,
         "last_closed_trade": None,
         "recent_signals": [],
+        "daily_trend": None,
     }
 
 
 class StateStore:
-    def __init__(self, path: str):
+    def __init__(self, path: str, account_balance: float = 5000.0):
         self.path = path
+        self.account_balance = float(account_balance)
         self.lock = threading.Lock()
         self.state = self._load()
 
     def _load(self) -> dict:
-        st = empty_state()
+        st = empty_state(self.account_balance)
         try:
             if os.path.exists(self.path):
                 with open(self.path, "r", encoding="utf-8") as f:
@@ -45,7 +52,7 @@ class StateStore:
                     st.update(data)
                     log.info("Loaded state from %s", self.path)
                 else:
-                    log.warning("State file %s has unknown format; starting clean", self.path)
+                    log.warning("State file %s has unknown/old format; starting clean v2 state", self.path)
         except Exception as exc:
             log.warning("Could not read state file %s (%s); starting clean", self.path, exc)
         return st
@@ -59,7 +66,6 @@ class StateStore:
                 json.dump(self.state, f, indent=2, default=str)
             os.replace(tmp, self.path)
         except Exception as exc:
-            # e.g. read-only filesystem: keep running with in-memory state
             log.warning("Could not save state file %s (%s); continuing in memory", self.path, exc)
 
     def reset_trade(self) -> dict | None:
@@ -67,3 +73,10 @@ class StateStore:
         self.state["active_trade"] = None
         self.save()
         return old
+
+    def set_balance(self, amount: float) -> dict:
+        st = self.state
+        st["balance"] = round(float(amount), 2)
+        st["peak_balance"] = round(max(float(st.get("peak_balance") or 0.0), float(amount)), 2)
+        self.save()
+        return {"balance": st["balance"], "peak_balance": st["peak_balance"]}

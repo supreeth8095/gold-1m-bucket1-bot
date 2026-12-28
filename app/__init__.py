@@ -1,2 +1,2 @@
-"""Bucket 1 (1-minute Gold) alert bot."""
-__version__ = "1.0.0"
+"""Gold Wick Sniper v2 (1-minute Gold) alert bot."""
+__version__ = "2.0.0"

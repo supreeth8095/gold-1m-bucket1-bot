@@ -1,4 +1,4 @@
-"""FastAPI web service for the Bucket 1 1-minute Gold alert bot."""
+"""FastAPI web service for the Gold Wick Sniper v2 1-minute Gold alert bot."""
 from __future__ import annotations
 
 import hmac
@@ -19,17 +19,17 @@ from .strategy import iso
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("bucket1.api")
+log = logging.getLogger("wicksniper.api")
 
 
 def create_app(settings: Settings | None = None, client=None, notifier=None, store=None) -> FastAPI:
     settings = settings or Settings.from_env()
-    store = store or StateStore(settings.state_file)
+    store = store or StateStore(settings.state_file, settings.account_balance)
     client = client or BinanceClient(settings.binance_urls, settings.symbol, settings.http_timeout)
     notifier = notifier or Notifier(settings.ntfy_base_url, settings.ntfy_topic, settings.dry_run)
     scanner = Scanner(settings, store, client, notifier)
 
-    app = FastAPI(title="Gold Wick Sniper (1M Alert Bot)", version=__version__)
+    app = FastAPI(title="Gold Wick Sniper v2 (1M Alert Bot)", version=__version__)
     app.state.settings = settings
     app.state.store = store
     app.state.scanner = scanner
@@ -45,8 +45,9 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
     def status_payload() -> dict:
         now = now_ms()
         st = store.state
+        daily = st.get("daily_trend") or {"daily_trend": "UNKNOWN (run /scan once)"}
         return {
-            "service": "Gold Wick Sniper (1M Alert Bot)",
+            "service": "Gold Wick Sniper v2 (1M Alert Bot)",
             "version": __version__,
             "status": "running",
             "now_utc": iso(now),
@@ -54,8 +55,16 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
             "utc_weekday": datetime.fromtimestamp(now / 1000, tz=timezone.utc).strftime("%A"),
             "dry_run": settings.dry_run,
             "notify_on_close": settings.notify_on_close,
+            "notify_on_trail": settings.notify_on_trail,
             "secret_required": bool(settings.scan_secret),
             "symbol": settings.symbol,
+            "daily_trend": daily.get("daily_trend"),
+            "daily_ema20": daily.get("d_ema20"),
+            "daily_ema50": daily.get("d_ema50"),
+            "daily_bar_utc": daily.get("daily_bar_utc"),
+            "skip_utc_hours": sorted(settings.skip_utc_hours),
+            "max_risk_usd": settings.max_risk_usd,
+            "account": scanner.account_summary(),
             "active_trade": st.get("active_trade"),
             "last_scan": st.get("last_scan"),
             "last_signal": st.get("last_signal"),
@@ -88,8 +97,8 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         return _scan()
 
     def _test_alert():
-        title = "Gold Wick Sniper \u00b7 Test Alert"
-        body = ("This is a test push from your Gold Wick Sniper 1-minute Gold alert bot.\n"
+        title = "\U0001F514 Gold Wick Sniper v2 \u00b7 Test Alert"
+        body = ("This is a test push from your Gold Wick Sniper v2 alert bot.\n"
                 "Time: %s\nIf you can read this, ntfy alerts are working." % ist_str(now_ms()))
         res = notifier.send(title, body, {"Title": title, "Tags": "bell"})
         return {"status": "sent" if res.get("ok") else "failed", "dry_run": settings.dry_run, "result": res}
@@ -104,19 +113,61 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         check_secret(secret, x_scan_secret)
         return _test_alert()
 
+    def _reset_trade():
+        with store.lock:
+            old = store.reset_trade()
+        return {"status": "cleared" if old else "no_active_trade", "cleared_trade": old,
+                "note": "Balance is not changed. If you closed the trade yourself, update it with /set-balance?amount=..."}
+
     @app.post("/reset-trade")
     def reset_trade(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
         check_secret(secret, x_scan_secret)
-        with store.lock:
-            old = store.reset_trade()
-        return {"status": "cleared" if old else "no_active_trade", "cleared_trade": old}
+        return _reset_trade()
 
     @app.get("/reset-trade")
     def reset_trade_get(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
         check_secret(secret, x_scan_secret)
+        return _reset_trade()
+
+    def _set_balance(amount: float | None):
+        if amount is None or amount <= 0 or amount != amount or amount > 1e12:
+            raise HTTPException(status_code=400, detail="Pass a positive amount, e.g. /set-balance?amount=5000")
         with store.lock:
-            old = store.reset_trade()
-        return {"status": "cleared" if old else "no_active_trade", "cleared_trade": old}
+            old = store.state.get("balance")
+            res = store.set_balance(amount)
+        return {"status": "balance_updated", "previous_balance": old, **res,
+                "next_trade_risk_budget_usd": round(res["balance"] * settings.risk_pct, 2)}
+
+    @app.post("/set-balance")
+    def set_balance_post(amount: float | None = Query(default=None), secret: str | None = Query(default=None),
+                         x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return _set_balance(amount)
+
+    @app.get("/set-balance")
+    def set_balance_get(amount: float | None = Query(default=None), secret: str | None = Query(default=None),
+                        x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return _set_balance(amount)
+
+    def _reset_balance():
+        with store.lock:
+            old = store.state.get("balance")
+            store.state["balance"] = round(settings.account_balance, 2)
+            store.state["peak_balance"] = round(settings.account_balance, 2)
+            store.save()
+        return {"status": "balance_reset", "previous_balance": old, "balance": store.state["balance"],
+                "peak_balance": store.state["peak_balance"]}
+
+    @app.post("/reset-balance")
+    def reset_balance_post(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return _reset_balance()
+
+    @app.get("/reset-balance")
+    def reset_balance_get(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return _reset_balance()
 
     return app
 

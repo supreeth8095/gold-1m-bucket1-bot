@@ -1,8 +1,10 @@
-"""Environment-variable configuration."""
+"""Environment-variable configuration (Gold Wick Sniper v2)."""
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+
+from .strategy import V2Params
 
 
 def _bool(value: str | None, default: bool) -> bool:
@@ -13,8 +15,29 @@ def _bool(value: str | None, default: bool) -> bool:
 
 def _dates(value: str | None) -> set[str]:
     if value is None:
-        value = "2026-12-25,2027-01-01"
+        return set()
     return {d.strip() for d in value.split(",") if d.strip()}
+
+
+def _hours(value: str | None, default: str = "0,1,2,3,4,5,6") -> set[int]:
+    if value is None:
+        value = default
+    out = set()
+    for part in value.split(","):
+        part = part.strip()
+        if part:
+            h = int(part)
+            if 0 <= h <= 23:
+                out.add(h)
+    return out
+
+
+def _float(e: dict, key: str, default: float) -> float:
+    v = e.get(key)
+    try:
+        return float(v) if v is not None and str(v).strip() != "" else default
+    except ValueError:
+        return default
 
 
 @dataclass
@@ -24,7 +47,8 @@ class Settings:
     ntfy_base_url: str = "https://ntfy.sh"
     scan_secret: str = ""
     notify_on_close: bool = True
-    skip_dates: set[str] = field(default_factory=lambda: {"2026-12-25", "2027-01-01"})
+    notify_on_trail: bool = True
+    skip_dates: set[str] = field(default_factory=set)
     dry_run: bool = False
     state_file: str = "state.json"
     symbol: str = "PAXGUSDT"
@@ -33,23 +57,52 @@ class Settings:
         "https://api.binance.com/api/v3/klines",
     )
     http_timeout: float = 10.0
-    # If the server was down, catch up on missed closed minutes so cooldown / open-trade
-    # bookkeeping stays identical to the backtest. Missed signals older than
-    # stale_alert_minutes are recorded but never pushed as fresh entries.
     catchup_max_minutes: int = 180
     stale_alert_minutes: int = 3
+    # v2 strategy
+    touch_zone_pct: float = 0.0012
+    sl_buffer_pct: float = 0.0018
+    min_risk_usd: float = 1.0
+    min_risk_pct: float = 0.0005
+    max_risk_usd: float = 20.0
+    skip_utc_hours: set[int] = field(default_factory=lambda: {0, 1, 2, 3, 4, 5, 6})
+    trail_trigger_r: float = 3.0
+    trail_dist_r: float = 1.0
+    trail_notify_step_r: float = 0.5
+    spread_usd: float = 0.32
+    # v2 sizing
+    account_balance: float = 5000.0
+    risk_pct: float = 0.01
+    min_lot_size: float = 0.01
+    lot_step: float = 0.01
+
+    def params(self) -> V2Params:
+        return V2Params(
+            touch_zone_pct=self.touch_zone_pct,
+            sl_buffer_pct=self.sl_buffer_pct,
+            min_risk_usd=self.min_risk_usd,
+            min_risk_pct=self.min_risk_pct,
+            max_risk_usd=self.max_risk_usd,
+            skip_utc_hours=self.skip_utc_hours,
+            trail_trigger_r=self.trail_trigger_r,
+            trail_dist_r=self.trail_dist_r,
+        )
 
     @classmethod
     def from_env(cls, env: dict | None = None) -> "Settings":
         e = os.environ if env is None else env
+        dry = _bool(e.get("DRY_RUN"), False)
+        if "NTFY_ENABLED" in e and not _bool(e.get("NTFY_ENABLED"), True):
+            dry = True
         s = cls(
-            port=int(e.get("PORT") or 8081),
+            port=int(e.get("PORT") or e.get("SERVER_PORT") or 8081),
             ntfy_topic=(e.get("NTFY_TOPIC") or "supreeth-gold-alerts-8492").strip(),
             ntfy_base_url=(e.get("NTFY_BASE_URL") or "https://ntfy.sh").strip().rstrip("/"),
             scan_secret=(e.get("SCAN_SECRET") or "").strip(),
             notify_on_close=_bool(e.get("NOTIFY_ON_CLOSE"), True),
+            notify_on_trail=_bool(e.get("NOTIFY_ON_TRAIL"), True),
             skip_dates=_dates(e.get("SKIP_DATES")),
-            dry_run=_bool(e.get("DRY_RUN"), False),
+            dry_run=dry,
             state_file=(e.get("STATE_FILE") or "state.json").strip(),
             symbol=(e.get("SYMBOL") or "PAXGUSDT").strip(),
         )
@@ -58,4 +111,18 @@ class Settings:
             s.binance_urls = tuple(u.strip() for u in urls.split(",") if u.strip())
         if e.get("CATCHUP_MAX_MINUTES"):
             s.catchup_max_minutes = int(e["CATCHUP_MAX_MINUTES"])
+        s.touch_zone_pct = _float(e, "TOUCH_ZONE_PCT", s.touch_zone_pct)
+        s.sl_buffer_pct = _float(e, "SL_BUFFER_PCT", s.sl_buffer_pct)
+        s.min_risk_usd = _float(e, "MIN_RISK_USD", s.min_risk_usd)
+        s.min_risk_pct = _float(e, "MIN_RISK_PCT", s.min_risk_pct)
+        s.max_risk_usd = _float(e, "MAX_RISK_USD", s.max_risk_usd)
+        s.skip_utc_hours = _hours(e.get("SKIP_UTC_HOURS"))
+        s.trail_trigger_r = _float(e, "TRAIL_TRIGGER_R", s.trail_trigger_r)
+        s.trail_dist_r = _float(e, "TRAIL_DIST_R", s.trail_dist_r)
+        s.trail_notify_step_r = _float(e, "TRAIL_NOTIFY_STEP_R", s.trail_notify_step_r)
+        s.spread_usd = _float(e, "SPREAD_USD", s.spread_usd)
+        s.account_balance = _float(e, "ACCOUNT_BALANCE", s.account_balance)
+        s.risk_pct = _float(e, "RISK_PCT", s.risk_pct)
+        s.min_lot_size = _float(e, "MIN_LOT_SIZE", s.min_lot_size)
+        s.lot_step = _float(e, "LOT_STEP", s.lot_step)
         return s

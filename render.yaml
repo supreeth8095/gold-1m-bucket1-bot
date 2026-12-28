@@ -15,8 +15,18 @@ services:
         value: https://ntfy.sh
       - key: NOTIFY_ON_CLOSE
         value: "true"
+      - key: NOTIFY_ON_TRAIL
+        value: "true"
       - key: SKIP_DATES
-        value: "2026-12-25,2027-01-01"
+        value: ""
+      - key: SKIP_UTC_HOURS
+        value: "0,1,2,3,4,5,6"
+      - key: ACCOUNT_BALANCE
+        value: "5000"
+      - key: RISK_PCT
+        value: "0.01"
+      - key: MAX_RISK_USD
+        value: "20"
       - key: DRY_RUN
         value: "false"
       - key: STATE_FILE
