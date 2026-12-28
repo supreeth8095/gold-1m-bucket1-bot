@@ -31,9 +31,19 @@ services:
         value: "false"
       - key: STATE_FILE
         value: state.json
-      # Price feed. Leave DATA_PROVIDER empty for automatic: OANDA once OANDA_API_TOKEN is set,
-      # otherwise Binance PAXGUSDT. Paste your free OANDA Practice token as OANDA_API_TOKEN.
+      # Price feed. Set DATA_FEED=twelvedata for free spot XAU/USD from Twelve Data (works in India),
+      # and paste your free key as TWELVEDATA_API_KEY. Leave both DATA_FEED and DATA_PROVIDER empty
+      # for automatic: OANDA once OANDA_API_TOKEN is set, otherwise Binance PAXGUSDT.
+      - key: DATA_FEED
+        value: ""
       - key: DATA_PROVIDER
+        value: ""
+      - key: TWELVEDATA_API_KEY
+        sync: false
+      - key: TWELVEDATA_SYMBOL
+        value: XAU/USD
+      # Optional. Empty = 110 seconds for Twelve Data (scans about every 2 minutes), 0 otherwise.
+      - key: MIN_SCAN_INTERVAL_SECONDS
         value: ""
       - key: OANDA_API_TOKEN
         sync: false

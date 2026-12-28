@@ -1,6 +1,6 @@
 # Gold Wick Sniper v2 (1-Minute Gold Alert Bot)
 
-A small Python web service that checks **spot Gold (OANDA `XAU_USD`)** — or, as a fallback,
+A small Python web service that checks **spot Gold (Twelve Data `XAU/USD` or OANDA `XAU_USD`)** — or, as a fallback,
 **Binance PAXGUSDT** (a gold-backed token that tracks gold) — every minute and sends a **phone alert via ntfy.sh** when the **Gold Wick Sniper v2** setup appears.
 It also tracks the open trade (trailing stop, 24h max hold) and your paper balance.
 
@@ -87,7 +87,7 @@ Emoji titles are sent through ntfy's JSON publish API (UTF-8), so HTTP headers n
 | Address | What it does |
 |---|---|
 | `GET /` or `GET /health` | Status, time, Daily trend (EMA20/EMA50), balance, open trade, last scan |
-| `GET /scan` or `POST /scan` | Runs one scan (cron-job.org calls this every minute) |
+| `GET /scan` or `POST /scan` | Runs one scan (cron-job.org calls this every minute). `?force=1` skips the Twelve Data throttle |
 | `GET /test-alert` or `POST /test-alert` | Sends a test push |
 | `GET/POST /reset-trade` | Clears the open-trade slot if you closed the trade yourself (balance unchanged) |
 | `GET/POST /set-balance?amount=5000` | Sets your current balance (used for the next lot size) |
@@ -114,7 +114,12 @@ Settings (environment variables):
 | `MIN_LOT_SIZE` / `LOT_STEP` | `0.01` / `0.01` | Lot rounding |
 | `DRY_RUN` | `false` | `true` = never send to ntfy (`NTFY_ENABLED=false` does the same) |
 | `STATE_FILE` | `state.json` | Saved bot memory (trade, balance, peak, closed count, total P&L) |
-| `DATA_PROVIDER` | auto | `oanda` or `binance`. Empty = `oanda` if `OANDA_API_TOKEN` is set, else `binance` |
+| `DATA_FEED` | auto | `twelvedata`, `oanda` or `binance` (newer name for `DATA_PROVIDER`; wins if both are set). Empty = `oanda` if `OANDA_API_TOKEN` is set, else `binance` |
+| `DATA_PROVIDER` | auto | Older name for `DATA_FEED`, still works |
+| `TWELVEDATA_API_KEY` | empty | Free key from https://twelvedata.com/register (needed for `DATA_FEED=twelvedata`) |
+| `TWELVEDATA_SYMBOL` | `XAU/USD` | Twelve Data symbol |
+| `TWELVEDATA_BASE_URL` | `https://api.twelvedata.com` | Twelve Data API address |
+| `MIN_SCAN_INTERVAL_SECONDS` | `110` for Twelve Data, `0` otherwise | Minimum seconds between real scans; earlier `/scan` calls answer `throttled` |
 | `OANDA_API_TOKEN` | empty | Free token from OANDA **Manage API Access** |
 | `OANDA_ENV` | `practice` | `practice` (api-fxpractice.oanda.com) or `live` (api-fxtrade.oanda.com) |
 | `OANDA_INSTRUMENT` | `XAU_USD` | OANDA instrument |
@@ -132,7 +137,7 @@ py -3.12 -m venv .venv
 pip install -r requirements-dev.txt
 pytest -v
 ```
-All tests should pass. Tests never contact ntfy, Binance or OANDA.
+All tests should pass. Tests never contact ntfy, Binance, OANDA or Twelve Data.
 
 Dry-run locally (no phone alerts):
 ```powershell
@@ -183,6 +188,42 @@ Notes:
   backtest and Binance (OANDA's own default is 17:00 New York).
 - To go back to Binance, set `DATA_PROVIDER=binance` (the token can stay saved).
 - Spot Gold is closed on weekends, so there are no new candles from Friday night to Sunday evening (UTC).
+
+
+## 5c. Switch the price feed to Twelve Data spot XAU/USD (free, works in India)
+
+Twelve Data gives real spot Gold (`XAU/USD`) prices, normally very close to your Vantage `XAUUSD`
+chart, and does not need a broker account. The free plan allows **800 API credits per day**.
+
+1. Sign up free at https://twelvedata.com/register (email only, no card).
+2. Copy your API key from the Twelve Data dashboard.
+3. In Render open your service -> **Environment** and set:
+   - `DATA_FEED` = `twelvedata`
+   - `TWELVEDATA_API_KEY` = the key you copied (keep it private, never put it in GitHub)
+   - `TWELVEDATA_SYMBOL` = `XAU/USD` (optional, this is the default)
+   - If `OANDA_API_TOKEN` is still saved, that is fine: `DATA_FEED=twelvedata` wins.
+4. Save. Render redeploys. Open `https://<your-app>.onrender.com/health`: it should show
+   `"data_provider": "twelvedata"`, `"symbol": "XAU/USD"`, `"twelvedata_api_key_set": true`,
+   `"api_calls_today"` and `"api_daily_limit": 800`.
+5. If an old trade from the Binance PAXG feed is still open, call `/reset-trade` once, because its
+   prices were on the PAXG scale.
+
+How the bot stays inside the free 800 credits/day:
+- **Scans about every 2 minutes.** `MIN_SCAN_INTERVAL_SECONDS` defaults to 110 for Twelve Data.
+  If cron-job.org calls `/scan` every minute, the in-between calls answer
+  `"status": "throttled"` without contacting Twelve Data. cron-job.org can stay at every minute
+  or be changed to every 2 minutes. Every new closed 1-minute candle is still checked on the next
+  scan (catch-up), so no setup is missed. Add `?force=1` to `/scan` to scan immediately.
+- **1-hour, 4-hour and Daily candles are cached.** Daily is fetched about once per UTC day,
+  4-hour once per 4-hour block, 1-hour once per hour. Only the 1-minute candles are fetched on
+  every active scan.
+- **Weekends and the Asia session cost nothing when no trade is open.** On Saturday/Sunday (UTC)
+  or 00:00-06:59 UTC (5:30 AM - 12:29 PM IST) `/scan` answers `"status": "skipped"` with no
+  Twelve Data call. If a trade is still open overnight, the bot keeps checking it about every
+  5 minutes so the stop, trailing stop and 24-hour close still fire.
+- Typical weekday use is about **530 credits**, safely under 800. `/health` shows `api_calls_today`.
+
+Only fully closed candles are used: a candle is kept only once its close time has passed.
 
 ## 6. cron-job.org
 

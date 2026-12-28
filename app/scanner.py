@@ -3,7 +3,9 @@ alert on v2 signals with 1% dynamic lot sizing, update the paper balance on clos
 from __future__ import annotations
 
 import logging
+import math
 import time
+from datetime import datetime, timezone
 
 from . import notifier as nt
 from .config import Settings
@@ -101,10 +103,61 @@ class Scanner:
             events.append(ev)
 
     # ------------------------------------------------------------------ main
-    def scan(self, now: int | None = None) -> dict:
+    def scan(self, now: int | None = None, force: bool = False) -> dict:
         now = now_ms() if now is None else now
         with self.store.lock:
-            return self._scan(now)
+            gate = self._gate(now, force)
+            if gate is not None:
+                return gate
+            try:
+                return self._scan(now)
+            finally:
+                # Remember when this real scan finished (also after a data error, so a broken
+                # feed is not retried every minute and cannot burn Twelve Data credits).
+                self.store.state["last_scan_epoch"] = now / 1000.0
+                self.store.save()
+
+    # ------------------------------------------------------------------ credit-saving gates
+    def _quiet_reason(self, now: int) -> str | None:
+        """'weekend' / 'asia_session' when no new v2 signal can happen, else None."""
+        dt = datetime.fromtimestamp(now / 1000, tz=timezone.utc)
+        if dt.weekday() >= 5:
+            return "weekend"
+        if dt.hour in self.s.skip_utc_hours:
+            return "asia_session"
+        return None
+
+    def _gate(self, now: int, force: bool) -> dict | None:
+        """Twelve Data only: skip (0 credits) on weekends/Asia when flat, and throttle scans."""
+        if self.s.data_provider != "twelvedata":
+            return None
+        st = self.store.state
+        has_trade = bool(st.get("active_trade"))
+        quiet = self._quiet_reason(now)
+        base = {
+            "version": "v2",
+            "now_utc": iso(now),
+            "now_ist": nt.ist_str(now),
+            "data_provider": self.s.data_provider,
+            "symbol": self.s.symbol,
+            "active_trade": st.get("active_trade"),
+        }
+        if quiet and not has_trade:
+            return dict(base, status="skipped", reason=quiet, api_calls_made=0,
+                        note="No open trade and no new signals possible now (%s); "
+                             "Twelve Data was not called, so no API credits were used." % quiet)
+        interval = float(self.s.min_scan_interval_seconds)
+        if quiet and has_trade:
+            interval = max(interval, float(self.s.open_trade_monitor_interval_seconds))
+        last = st.get("last_scan_epoch")
+        if not force and interval > 0 and last is not None:
+            elapsed = now / 1000.0 - float(last)
+            if 0 <= elapsed < interval:
+                return dict(base, status="throttled", next_scan_in_sec=int(math.ceil(interval - elapsed)),
+                            min_scan_interval_seconds=interval, api_calls_made=0,
+                            note="Scan came sooner than MIN_SCAN_INTERVAL_SECONDS after the previous scan; "
+                                 "skipped to save Twelve Data credits. Add ?force=1 to scan anyway.")
+        return None
 
     def _scan(self, now: int) -> dict:
         st = self.store.state

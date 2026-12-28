@@ -22,10 +22,22 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
 log = logging.getLogger("wicksniper.api")
 
 
+def _truthy(value: str | None) -> bool:
+    return value is not None and value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
 def create_app(settings: Settings | None = None, client=None, notifier=None, store=None) -> FastAPI:
     settings = settings or Settings.from_env()
     store = store or StateStore(settings.state_file, settings.account_balance)
-    client = client or build_market_client(settings)
+
+    def count_api_call() -> None:
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with store.lock:
+            store.add_api_call(day)
+
+    client = client or build_market_client(settings, on_call=count_api_call)
+    if getattr(client, "provider", "") == "twelvedata" and getattr(client, "on_call", None) is None:
+        client.on_call = count_api_call
     notifier = notifier or Notifier(settings.ntfy_base_url, settings.ntfy_topic, settings.dry_run)
     scanner = Scanner(settings, store, client, notifier)
 
@@ -78,6 +90,13 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
             payload["oanda_env"] = settings.oanda_env
             payload["oanda_price"] = settings.oanda_price
             payload["oanda_token_set"] = bool(settings.oanda_api_token)
+        if settings.data_provider == "twelvedata":
+            day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            payload["twelvedata_api_key_set"] = bool(settings.twelvedata_api_key)
+            payload["min_scan_interval_seconds"] = settings.min_scan_interval_seconds
+            payload["api_calls_today"] = store.api_calls_today(day)
+            payload["api_daily_limit"] = settings.twelvedata_daily_limit
+            payload["api_usage_date_utc"] = day
         return payload
 
     @app.get("/")
@@ -88,22 +107,24 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
     def health():
         return provider_payload()
 
-    def _scan():
+    def _scan(force: bool = False):
         try:
-            return scanner.scan()
+            return scanner.scan(force=force)
         except MarketDataError as exc:
             log.warning("Scan failed: %s", exc)
             return JSONResponse(status_code=502, content={"status": "data_error", "error": str(exc)})
 
     @app.get("/scan")
-    def scan_get(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+    def scan_get(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None),
+                 force: str | None = Query(default=None)):
         check_secret(secret, x_scan_secret)
-        return _scan()
+        return _scan(_truthy(force))
 
     @app.post("/scan")
-    def scan_post(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+    def scan_post(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None),
+                  force: str | None = Query(default=None)):
         check_secret(secret, x_scan_secret)
-        return _scan()
+        return _scan(_truthy(force))
 
     def _test_alert():
         title = "\U0001F514 Gold Wick Sniper v2 \u00b7 Test Alert"

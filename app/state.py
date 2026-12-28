@@ -32,6 +32,8 @@ def empty_state(account_balance: float = 5000.0) -> dict:
         "last_closed_trade": None,
         "recent_signals": [],
         "daily_trend": None,
+        "last_scan_epoch": None,     # epoch seconds when the last real scan finished (scan throttle)
+        "api_usage": {},             # {"date": "YYYY-MM-DD" (UTC), "calls": n} Twelve Data credit counter
     }
 
 
@@ -39,7 +41,7 @@ class StateStore:
     def __init__(self, path: str, account_balance: float = 5000.0):
         self.path = path
         self.account_balance = float(account_balance)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()  # re-entrant: the Twelve Data credit counter saves while a scan holds the lock
         self.state = self._load()
 
     def _load(self) -> dict:
@@ -80,3 +82,15 @@ class StateStore:
         st["peak_balance"] = round(max(float(st.get("peak_balance") or 0.0), float(amount)), 2)
         self.save()
         return {"balance": st["balance"], "peak_balance": st["peak_balance"]}
+
+    # ------------------------------------------------------------------ Twelve Data credit counter
+    def api_calls_today(self, utc_date: str) -> int:
+        usage = self.state.get("api_usage") or {}
+        return int(usage.get("calls", 0)) if usage.get("date") == utc_date else 0
+
+    def add_api_call(self, utc_date: str) -> int:
+        usage = self.state.get("api_usage") or {}
+        calls = int(usage.get("calls", 0)) + 1 if usage.get("date") == utc_date else 1
+        self.state["api_usage"] = {"date": utc_date, "calls": calls}
+        self.save()
+        return calls

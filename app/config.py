@@ -57,8 +57,17 @@ class Settings:
         "https://api.binance.com/api/v3/klines",
     )
     http_timeout: float = 10.0
-    # data provider: "oanda" (spot XAU_USD) or "binance" (PAXGUSDT)
+    # data provider: "oanda" (spot XAU_USD), "binance" (PAXGUSDT) or "twelvedata" (spot XAU/USD)
     data_provider: str = "binance"
+    twelvedata_api_key: str = ""
+    twelvedata_symbol: str = "XAU/USD"
+    twelvedata_base_url: str = "https://api.twelvedata.com"
+    twelvedata_daily_limit: int = 800
+    # Minimum seconds between two real scans. Default 110 for Twelve Data (keeps the free
+    # 800 credits/day safe even if cron-job.org pings every minute), 0 for Binance/OANDA.
+    min_scan_interval_seconds: float = 0.0
+    # Twelve Data only: while a trade is open during Asia / weekend, check it at most this often.
+    open_trade_monitor_interval_seconds: float = 300.0
     oanda_api_token: str = ""
     oanda_env: str = "practice"
     oanda_instrument: str = "XAU_USD"
@@ -118,14 +127,29 @@ class Settings:
         s.oanda_instrument = (e.get("OANDA_INSTRUMENT") or "XAU_USD").strip()
         s.oanda_price = (e.get("OANDA_PRICE") or "B").strip().upper()
         s.oanda_base_url = (e.get("OANDA_BASE_URL") or "").strip().rstrip("/")
-        provider = (e.get("DATA_PROVIDER") or "").strip().lower()
-        if provider in ("oanda", "binance"):
+        s.twelvedata_api_key = (e.get("TWELVEDATA_API_KEY") or "").strip()
+        s.twelvedata_symbol = (e.get("TWELVEDATA_SYMBOL") or "XAU/USD").strip()
+        s.twelvedata_base_url = (e.get("TWELVEDATA_BASE_URL") or "https://api.twelvedata.com").strip().rstrip("/")
+        # DATA_FEED is the newer name; DATA_PROVIDER still works. DATA_FEED wins if both are set.
+        provider = (e.get("DATA_FEED") or "").strip().lower() or (e.get("DATA_PROVIDER") or "").strip().lower()
+        if provider in ("oanda", "binance", "twelvedata"):
             s.data_provider = provider
         else:
             # Not set (or unknown): OANDA as soon as a token is pasted, otherwise keep Binance.
             s.data_provider = "oanda" if s.oanda_api_token else "binance"
         if s.data_provider == "oanda":
             s.symbol = s.oanda_instrument
+        elif s.data_provider == "twelvedata":
+            s.symbol = s.twelvedata_symbol
+        default_interval = 110.0 if s.data_provider == "twelvedata" else 0.0
+        s.min_scan_interval_seconds = max(0.0, _float(e, "MIN_SCAN_INTERVAL_SECONDS", default_interval))
+        s.open_trade_monitor_interval_seconds = max(
+            0.0, _float(e, "OPEN_TRADE_MONITOR_INTERVAL_SECONDS", s.open_trade_monitor_interval_seconds))
+        try:
+            if (e.get("TWELVEDATA_DAILY_LIMIT") or "").strip():
+                s.twelvedata_daily_limit = int(e["TWELVEDATA_DAILY_LIMIT"])
+        except ValueError:
+            pass
         urls = e.get("BINANCE_KLINES_URLS", "")
         if urls.strip():
             s.binance_urls = tuple(u.strip() for u in urls.split(",") if u.strip())
