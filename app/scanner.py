@@ -124,6 +124,8 @@ class Scanner:
             "now_utc": iso(now),
             "now_ist": nt.ist_str(now),
             "data_source": data.get("source"),
+            "data_provider": self.s.data_provider,
+            "symbol": self.s.symbol,
             "candles": {"m1_closed": len(m1), "h1_closed": len(h1), "h4_closed": len(h4),
                         "d1_closed": len(d1), "d1_weekday_closed": len(ctx.d1)},
             "latest_closed_1m_utc": iso(latest["t"]),

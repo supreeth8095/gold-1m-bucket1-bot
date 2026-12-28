@@ -31,6 +31,18 @@ services:
         value: "false"
       - key: STATE_FILE
         value: state.json
+      # Price feed. Leave DATA_PROVIDER empty for automatic: OANDA once OANDA_API_TOKEN is set,
+      # otherwise Binance PAXGUSDT. Paste your free OANDA Practice token as OANDA_API_TOKEN.
+      - key: DATA_PROVIDER
+        value: ""
+      - key: OANDA_API_TOKEN
+        sync: false
+      - key: OANDA_ENV
+        value: practice
+      - key: OANDA_INSTRUMENT
+        value: XAU_USD
+      - key: OANDA_PRICE
+        value: B
       # Optional: set a secret in the Render dashboard, then add ?secret=... to the cron-job.org URL
       - key: SCAN_SECRET
         sync: false

@@ -57,6 +57,13 @@ class Settings:
         "https://api.binance.com/api/v3/klines",
     )
     http_timeout: float = 10.0
+    # data provider: "oanda" (spot XAU_USD) or "binance" (PAXGUSDT)
+    data_provider: str = "binance"
+    oanda_api_token: str = ""
+    oanda_env: str = "practice"
+    oanda_instrument: str = "XAU_USD"
+    oanda_price: str = "B"
+    oanda_base_url: str = ""   # optional override (testing); normally derived from OANDA_ENV
     catchup_max_minutes: int = 180
     stale_alert_minutes: int = 3
     # v2 strategy
@@ -106,6 +113,19 @@ class Settings:
             state_file=(e.get("STATE_FILE") or "state.json").strip(),
             symbol=(e.get("SYMBOL") or "PAXGUSDT").strip(),
         )
+        s.oanda_api_token = (e.get("OANDA_API_TOKEN") or "").strip()
+        s.oanda_env = (e.get("OANDA_ENV") or "practice").strip().lower()
+        s.oanda_instrument = (e.get("OANDA_INSTRUMENT") or "XAU_USD").strip()
+        s.oanda_price = (e.get("OANDA_PRICE") or "B").strip().upper()
+        s.oanda_base_url = (e.get("OANDA_BASE_URL") or "").strip().rstrip("/")
+        provider = (e.get("DATA_PROVIDER") or "").strip().lower()
+        if provider in ("oanda", "binance"):
+            s.data_provider = provider
+        else:
+            # Not set (or unknown): OANDA as soon as a token is pasted, otherwise keep Binance.
+            s.data_provider = "oanda" if s.oanda_api_token else "binance"
+        if s.data_provider == "oanda":
+            s.symbol = s.oanda_instrument
         urls = e.get("BINANCE_KLINES_URLS", "")
         if urls.strip():
             s.binance_urls = tuple(u.strip() for u in urls.split(",") if u.strip())

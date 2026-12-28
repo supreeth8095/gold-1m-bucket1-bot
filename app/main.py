@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 
 from . import __version__
 from .config import Settings
-from .market_data import BinanceClient, MarketDataError
+from .market_data import MarketDataError, build_market_client
 from .notifier import Notifier, ist_str
 from .scanner import Scanner, now_ms
 from .state import StateStore
@@ -25,7 +25,7 @@ log = logging.getLogger("wicksniper.api")
 def create_app(settings: Settings | None = None, client=None, notifier=None, store=None) -> FastAPI:
     settings = settings or Settings.from_env()
     store = store or StateStore(settings.state_file, settings.account_balance)
-    client = client or BinanceClient(settings.binance_urls, settings.symbol, settings.http_timeout)
+    client = client or build_market_client(settings)
     notifier = notifier or Notifier(settings.ntfy_base_url, settings.ntfy_topic, settings.dry_run)
     scanner = Scanner(settings, store, client, notifier)
 
@@ -58,6 +58,7 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
             "notify_on_trail": settings.notify_on_trail,
             "secret_required": bool(settings.scan_secret),
             "symbol": settings.symbol,
+            "data_provider": settings.data_provider,
             "daily_trend": daily.get("daily_trend"),
             "daily_ema20": daily.get("d_ema20"),
             "daily_ema50": daily.get("d_ema50"),
@@ -71,13 +72,21 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
             "last_closed_trade": st.get("last_closed_trade"),
         }
 
+    def provider_payload() -> dict:
+        payload = status_payload()
+        if settings.data_provider == "oanda":
+            payload["oanda_env"] = settings.oanda_env
+            payload["oanda_price"] = settings.oanda_price
+            payload["oanda_token_set"] = bool(settings.oanda_api_token)
+        return payload
+
     @app.get("/")
     def root():
-        return status_payload()
+        return provider_payload()
 
     @app.get("/health")
     def health():
-        return status_payload()
+        return provider_payload()
 
     def _scan():
         try:

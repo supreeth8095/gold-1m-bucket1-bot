@@ -1,7 +1,7 @@
 # Gold Wick Sniper v2 (1-Minute Gold Alert Bot)
 
-A small Python web service that checks **Binance PAXGUSDT** (a gold-backed token that tracks gold)
-every minute and sends a **phone alert via ntfy.sh** when the **Gold Wick Sniper v2** setup appears.
+A small Python web service that checks **spot Gold (OANDA `XAU_USD`)** — or, as a fallback,
+**Binance PAXGUSDT** (a gold-backed token that tracks gold) — every minute and sends a **phone alert via ntfy.sh** when the **Gold Wick Sniper v2** setup appears.
 It also tracks the open trade (trailing stop, 24h max hold) and your paper balance.
 
 It only sends alerts. It never places trades.
@@ -45,8 +45,9 @@ Re-run it with the bot's own code: `python tools/parity_replay_v2.py <XAUUSD_1m_
 
 > v2 worked on Gold only in cross-market tests. Paper trade it first.
 
-**Price note:** alerts use Binance PAXGUSDT prices. Your broker's XAUUSD can differ by a few dollars,
-so use the same distances.
+**Price note:** with the OANDA feed, alert prices are spot `XAU_USD` BID prices, normally within
+about $0.50-$1.00 of Vantage `XAUUSD`. With the Binance feed, prices are PAXGUSDT, which can be
+$5-$25+ away from spot XAUUSD, so then use the same distances rather than the absolute prices.
 
 ---
 
@@ -113,6 +114,12 @@ Settings (environment variables):
 | `MIN_LOT_SIZE` / `LOT_STEP` | `0.01` / `0.01` | Lot rounding |
 | `DRY_RUN` | `false` | `true` = never send to ntfy (`NTFY_ENABLED=false` does the same) |
 | `STATE_FILE` | `state.json` | Saved bot memory (trade, balance, peak, closed count, total P&L) |
+| `DATA_PROVIDER` | auto | `oanda` or `binance`. Empty = `oanda` if `OANDA_API_TOKEN` is set, else `binance` |
+| `OANDA_API_TOKEN` | empty | Free token from OANDA **Manage API Access** |
+| `OANDA_ENV` | `practice` | `practice` (api-fxpractice.oanda.com) or `live` (api-fxtrade.oanda.com) |
+| `OANDA_INSTRUMENT` | `XAU_USD` | OANDA instrument |
+| `OANDA_PRICE` | `B` | `B` bid (backtest / Vantage charts), `M` mid, `A` ask |
+| `SYMBOL` | `PAXGUSDT` | Binance symbol (only used with the Binance feed) |
 
 ---
 
@@ -125,7 +132,7 @@ py -3.12 -m venv .venv
 pip install -r requirements-dev.txt
 pytest -v
 ```
-All tests should pass. Tests never contact ntfy or Binance.
+All tests should pass. Tests never contact ntfy, Binance or OANDA.
 
 Dry-run locally (no phone alerts):
 ```powershell
@@ -153,6 +160,29 @@ Environment variables: `NTFY_TOPIC=supreeth-gold-alerts-8492`, `ACCOUNT_BALANCE=
 **Memory note:** Render's free disk is wiped on redeploy/restart. The bot then starts again from
 `ACCOUNT_BALANCE` with no open trade. If your real/paper balance differs, call
 `/set-balance?amount=...` after a redeploy.
+
+## 5b. Switch the price feed to OANDA spot XAU_USD (free)
+
+1. Create a free **OANDA Practice (demo)** account at oanda.com (no deposit needed).
+2. Log in, open **Manage API Access** (under your profile / account tools) and click **Generate**
+   to create a personal access token. Copy it. Keep it private; never put it in GitHub.
+3. In Render open your service -> **Environment** -> **Add Environment Variable**:
+   - `OANDA_API_TOKEN` = the token you copied
+   - `OANDA_ENV` = `practice`
+   - `OANDA_PRICE` = `B`
+   - `OANDA_INSTRUMENT` = `XAU_USD`
+   - `DATA_PROVIDER` can stay empty (OANDA turns on automatically once the token is set), or set it to `oanda`.
+4. Save. Render redeploys. Open `https://<your-app>.onrender.com/health`: it should show
+   `"data_provider": "oanda"`, `"symbol": "XAU_USD"`, `"oanda_env": "practice"`.
+5. Open `/scan` once: `"status": "ok"` and `"price"` should be close to your Vantage XAUUSD chart.
+
+Notes:
+- A Practice token only works with `OANDA_ENV=practice`; a Live token only with `OANDA_ENV=live`.
+  A mismatch gives `HTTP 401` in `/scan`.
+- The bot asks OANDA for 4H and Daily candles aligned to **00:00 UTC**, the same buckets as the
+  backtest and Binance (OANDA's own default is 17:00 New York).
+- To go back to Binance, set `DATA_PROVIDER=binance` (the token can stay saved).
+- Spot Gold is closed on weekends, so there are no new candles from Friday night to Sunday evening (UTC).
 
 ## 6. cron-job.org
 
