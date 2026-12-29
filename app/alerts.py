@@ -164,14 +164,76 @@ class TelegramSender:
         except Exception as exc:
             return {"ok": False, "error": self._hide("%s: %s" % (type(exc).__name__, exc))}
 
-    def send_html(self, text: str) -> dict:
-        res = self._call("sendMessage", {"chat_id": self.chat_id, "text": text, "parse_mode": "HTML",
-                                         "disable_web_page_preview": True})
-        res.pop("data", None)
+    def send_html(self, text: str, reply_markup: dict | None = None, disable_notification: bool = False) -> dict:
+        payload = {"chat_id": self.chat_id, "text": text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if disable_notification:
+            payload["disable_notification"] = True
+        res = self._call("sendMessage", payload)
+        data = res.pop("data", None) or {}
+        try:
+            res["message_id"] = (data.get("result") or {}).get("message_id")
+        except Exception:
+            res["message_id"] = None
         return res
 
     def get_updates(self) -> dict:
         return self._call("getUpdates", {}, http_get=True)
+
+    # ------------------------------------------------------------------ Got it alarm helpers
+    def get_updates_filtered(self, offset=None, allowed_updates=None, timeout: int = 0,
+                             http_timeout: float | None = None) -> dict:
+        import json as _json
+        params: dict = {"timeout": int(timeout)}
+        if offset is not None:
+            params["offset"] = int(offset)
+        if allowed_updates is not None:
+            params["allowed_updates"] = _json.dumps(list(allowed_updates))
+        url = "%s/bot%s/getUpdates" % (self.base_url, self.token)
+        try:
+            resp = self.session.get(url, params=params, timeout=http_timeout or self.timeout)
+            try:
+                data = resp.json()
+            except Exception:
+                data = {}
+            ok = resp.status_code < 300 and bool(data.get("ok", False))
+            out = {"ok": ok, "http_status": resp.status_code, "data": data}
+            if not ok:
+                out["error"] = self._hide(str(data.get("description", "HTTP %s" % resp.status_code)))
+            return out
+        except Exception as exc:
+            return {"ok": False, "error": self._hide("%s: %s" % (type(exc).__name__, exc))}
+
+    def delete_message(self, message_id) -> dict:
+        res = self._call("deleteMessage", {"chat_id": self.chat_id, "message_id": message_id})
+        res.pop("data", None)
+        return res
+
+    def edit_reply_markup(self, message_id, reply_markup: dict | None = None) -> dict:
+        payload = {"chat_id": self.chat_id, "message_id": message_id,
+                   "reply_markup": reply_markup if reply_markup is not None else {"inline_keyboard": []}}
+        res = self._call("editMessageReplyMarkup", payload)
+        res.pop("data", None)
+        return res
+
+    def edit_text(self, message_id, text: str, reply_markup: dict | None = None) -> dict:
+        """Edit a message's text. Without reply_markup the inline button is removed."""
+        payload = {"chat_id": self.chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True,
+                   "reply_markup": reply_markup if reply_markup is not None else {"inline_keyboard": []}}
+        res = self._call("editMessageText", payload)
+        res.pop("data", None)
+        return res
+
+    def answer_callback(self, callback_query_id, text: str = "") -> dict:
+        payload = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text
+        res = self._call("answerCallbackQuery", payload)
+        res.pop("data", None)
+        return res
 
 
 class AlertRouter:
@@ -196,7 +258,8 @@ class AlertRouter:
             out.append("ntfy")
         return out
 
-    def send_alert(self, text_html: str, priority: str = "urgent", tags: str = "") -> dict:
+    def send_alert(self, text_html: str, priority: str = "urgent", tags: str = "",
+                   telegram_markup: dict | None = None) -> dict:
         title = heading(text_html)
         result = {"title": title, "channels": {}}
         if self.dry_run:
@@ -207,7 +270,10 @@ class AlertRouter:
             return result
         active = self.active_channels()
         if "telegram" in active:
-            result["channels"]["telegram"] = self.telegram.send_html(text_html)
+            if telegram_markup is not None:
+                result["channels"]["telegram"] = self.telegram.send_html(text_html, reply_markup=telegram_markup)
+            else:
+                result["channels"]["telegram"] = self.telegram.send_html(text_html)
         if "ntfy" in active:
             body = plain(text_html)  # same content, without the <b> tags
             result["channels"]["ntfy"] = self.ntfy.send(title, body, {"Title": title, "Priority": priority,

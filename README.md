@@ -1,5 +1,7 @@
 # Gold Wick Sniper v3 (1-Minute Gold Alert Bot)
 
+**Version 3.1.0** adds the **Got it alarm** (section 3b): important Telegram alerts repeat until you tap **✅ Got it**.
+
 An upgraded copy of your live **Gold Wick Sniper v2** bot. It checks **spot Gold (Twelve Data `XAU/USD`)** every minute
 (through cron-job.org calling `/scan`) and sends alerts to **Telegram** (main channel) and **ntfy** (backup).
 It uses the **Final Champion** rules found in the 12-year / 22-year overnight research.
@@ -138,6 +140,78 @@ If Telegram is not configured, the bot simply skips it and keeps sending ntfy al
 
 ---
 
+## 3b. Got it alarm (repeat until you tap ✅ Got it)
+
+**How it works**
+- Alerts you must act on get a **✅ Got it** button under the Telegram message:
+  new trade (BUY/SELL), **MOVE SL**, **72H LIMIT — CLOSE** and **DEAD TRADE — CLOSE**.
+  Normal closes (SL / trailing SL hit) have no button, because there is nothing to do.
+- Until you tap **✅ Got it**, the bot sends the same alert again as a reminder about **every 60 seconds**,
+  for up to **30 minutes**. Each reminder starts with `🔔 Reminder 1`, `🔔 Reminder 2`, ... on the heading line.
+  The new reminder deletes the previous reminder, so the chat does not fill up. The first message stays.
+- When you tap **✅ Got it**, the reminders stop, the reminder copy is deleted, the button disappears from the
+  first message, and a line `✅ Acknowledged 16:32 IST` is added to it.
+- If a newer action alert for the trade arrives (for example MOVE SL while the new-trade alert is still waiting),
+  the older one stops repeating and the newest one repeats instead. When the trade closes, its reminders stop.
+  Only one alarm rings at a time.
+- The bot notices your tap on the next cron-job.org `/scan` (every minute), so it can take **up to about 1 minute**
+  after you tap before the reminders stop. One extra reminder can arrive in that minute.
+- ntfy stays the backup and still sends each alert only once.
+- Checking for your tap uses only Telegram, never Twelve Data, so it costs no price-data credits. It also works
+  when a scan is throttled, skipped (weekend / Asia hours) or paused after losses.
+
+Example reminder:
+```
+————————————————
+🔔 Reminder 2 · 🔴 SELL — Trade 1 of 12-12-26
+Entry: 4012.50
+...
+```
+
+**Try it**
+1. Open `https://<your-v3-app>.onrender.com/telegram-test-alarm`. You get a test SELL alert with the **✅ Got it** button
+   (Telegram only, no ntfy). Do not tap yet.
+2. Wait 1-2 minutes: reminders should arrive (cron-job.org must be calling `/scan` every minute).
+3. Tap **✅ Got it**. Within about a minute the reminders stop and the first message shows `✅ Acknowledged ... IST`.
+4. To stop an alarm by hand, open `/alarm-stop`.
+5. `/health` shows `alarm`: whether one is active, `repeats_so_far`, and `acknowledged`.
+
+**Make it loud on your Pixel 7 Pro**
+- In Telegram open the bot chat → tap the bot name → **Notifications** → **Customize**: pick a loud sound,
+  **Vibrate: Long**, **Importance: Urgent/High**.
+- When an alert arrives, **long-press its notification** and choose **Priority**. It then shows at the top,
+  pops up on screen and can get through Do Not Disturb.
+- Settings → **Modes** (Do Not Disturb) → **People** → **Conversations** → allow **Priority conversations**.
+- Settings → Apps → Telegram → **App battery usage** → **Unrestricted**, and keep Telegram notifications and
+  **Pop on screen** on.
+- Every reminder is a new notification with sound, so the alarm keeps ringing until you tap ✅ Got it.
+
+**Settings**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ALARM_ENABLED` | `true` | `false` = no button, no repeats (alerts as before) |
+| `ALARM_REPEAT_SECONDS` | `60` | Minimum seconds between reminders (minimum 10) |
+| `ALARM_MAX_MINUTES` | `30` | Stop repeating after this many minutes |
+| `TELEGRAM_WEBHOOK_SECRET` | empty | Only for the optional webhook (below) |
+| `TELEGRAM_WEBHOOK_MODE` | `false` | `true` = a webhook is set, so scans do not poll Telegram for taps |
+
+**Optional: instant tap with a webhook (not needed)**
+By default the bot asks Telegram for taps on every `/scan` (getUpdates). If you want the tap noticed instantly,
+you can set a Telegram webhook to `https://<your-v3-app>.onrender.com/telegram-webhook` with a `secret_token`,
+put the same value in `TELEGRAM_WEBHOOK_SECRET`, and set `TELEGRAM_WEBHOOK_MODE=true`.
+Telegram does not allow a webhook and getUpdates at the same time, so use one or the other.
+On Render Free the service sleeps when idle, which can delay webhook delivery, so the default polling is recommended.
+
+**Finding your chat id later:** `/telegram-chat-id` still works. It only reads messages and does not confirm or
+remove any taps. If the list is empty, send your bot a new message and reload (older messages may already have
+been cleared after a button tap was processed).
+
+**Restart note:** the alarm is saved in the bot's state file. If Render restarts or redeploys and wipes the disk,
+a ringing alarm is forgotten (no crash); the trade alerts themselves are not affected.
+
+---
+
 ## 4. Environment variables (Render)
 
 | Variable | Default | Meaning |
@@ -149,6 +223,9 @@ If Telegram is not configured, the bot simply skips it and keeps sending ntfy al
 | `MIN_SCAN_INTERVAL_SECONDS` | 110 for Twelve Data | Throttle between real scans |
 | `TELEGRAM_BOT_TOKEN` | empty | Token from @BotFather |
 | `TELEGRAM_CHAT_ID` | empty | Your chat id (see setup above) |
+| `ALARM_ENABLED` | `true` | Got it alarm on/off (section 3b) |
+| `ALARM_REPEAT_SECONDS` | `60` | Seconds between Got it reminders |
+| `ALARM_MAX_MINUTES` | `30` | Stop reminders after this many minutes |
 | `ALERT_CHANNELS` | `telegram,ntfy` | Which channels to use. A channel without its settings is skipped |
 | `NTFY_TOPIC` | `supreeth-gold-alerts-8492` | ntfy backup topic (use a different topic if you want v3 alerts separate from v2) |
 | `NTFY_BASE_URL` | `https://ntfy.sh` | ntfy server |
@@ -186,6 +263,9 @@ under the free 800. With an open trade overnight, monitoring every ~5 minutes ad
 | `GET /test-alert` | Test push on all active channels |
 | `GET /telegram-test` | Test message to Telegram only |
 | `GET /telegram-chat-id` | Shows chat ids that wrote to your bot |
+| `GET /telegram-test-alarm` | Sends a test alert with the ✅ Got it button that repeats like a real one |
+| `GET /alarm-stop` | Stops the current Got it alarm by hand |
+| `POST /telegram-webhook` | Optional: receives ✅ Got it taps instantly (needs `TELEGRAM_WEBHOOK_SECRET`) |
 | `GET /reset-trade` | Clears the open-trade slot if you closed it yourself |
 | `GET /set-balance?amount=5000` | Sets the balance |
 | `GET /reset-balance` | Back to `ACCOUNT_BALANCE` |

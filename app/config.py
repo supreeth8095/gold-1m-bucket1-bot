@@ -109,6 +109,12 @@ class Settings:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     alert_channels: tuple[str, ...] = ("telegram", "ntfy")
+    # Got it alarm
+    alarm_enabled: bool = True
+    alarm_repeat_seconds: float = 60.0
+    alarm_max_minutes: float = 30.0
+    telegram_webhook_secret: str = ""
+    telegram_webhook_mode: bool = False   # true = don't poll getUpdates (a webhook is set)
 
     def params(self) -> V2Params:
         return V2Params(
@@ -206,4 +212,9 @@ class Settings:
         if raw_ch:
             ch = tuple(c.strip() for c in raw_ch.replace(";", ",").split(",") if c.strip() in ("telegram", "ntfy"))
             s.alert_channels = ch or ("telegram", "ntfy")
+        s.alarm_enabled = _bool(e.get("ALARM_ENABLED"), True)
+        s.alarm_repeat_seconds = max(10.0, _float(e, "ALARM_REPEAT_SECONDS", s.alarm_repeat_seconds))
+        s.alarm_max_minutes = max(1.0, _float(e, "ALARM_MAX_MINUTES", s.alarm_max_minutes))
+        s.telegram_webhook_secret = (e.get("TELEGRAM_WEBHOOK_SECRET") or "").strip()
+        s.telegram_webhook_mode = _bool(e.get("TELEGRAM_WEBHOOK_MODE"), False)
         return s

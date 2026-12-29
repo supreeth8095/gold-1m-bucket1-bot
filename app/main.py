@@ -8,13 +8,14 @@ import logging
 import os
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import __version__
 from .config import Settings
 from .market_data import MarketDataError, build_market_client
 from .alerts import AlertRouter, TelegramSender
+from .alarm import AlarmManager
 from .notifier import Notifier, ist_str
 from .scanner import Scanner, now_ms
 from .state import StateStore
@@ -46,12 +47,15 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         telegram = TelegramSender(settings.telegram_bot_token, settings.telegram_chat_id, settings.http_timeout)
         notifier = AlertRouter(ntfy, telegram, settings.alert_channels, settings.dry_run)
     scanner = Scanner(settings, store, client, notifier)
+    alarm = AlarmManager(settings, store, notifier)
+    scanner.alarm = alarm
 
     app = FastAPI(title="Gold Wick Sniper v3 (1M Alert Bot)", version=__version__)
     app.state.settings = settings
     app.state.store = store
     app.state.scanner = scanner
     app.state.notifier = notifier
+    app.state.alarm = alarm
 
     def check_secret(secret: str | None, header: str | None) -> None:
         if not settings.scan_secret:
@@ -97,6 +101,7 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
             "last_scan": st.get("last_scan"),
             "last_signal": st.get("last_signal"),
             "last_closed_trade": st.get("last_closed_trade"),
+            "alarm": alarm.status(),
         }
 
     def provider_payload() -> dict:
@@ -154,6 +159,15 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         return provider_payload()
 
     def _scan(force: bool = False):
+        # Got it alarm first: reads button taps and repeats unacknowledged alerts. Telegram only,
+        # so it also runs when the scan itself is throttled / skipped / paused (no Twelve Data credits).
+        alarm_info = alarm.tick()
+        result = _scan_inner(force)
+        if isinstance(result, dict) and alarm_info and alarm_info.get("status") != "telegram_not_configured":
+            result["alarm"] = alarm_info
+        return result
+
+    def _scan_inner(force: bool = False):
         try:
             return scanner.scan(force=force)
         except MarketDataError as exc:
@@ -192,6 +206,8 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
     def _reset_trade():
         with store.lock:
             old = store.reset_trade()
+            if old:
+                alarm.trade_closed(old)  # trade cleared by hand: stop its Got it reminders
         return {"status": "cleared" if old else "no_active_trade", "cleared_trade": old,
                 "note": "Balance is not changed. If you closed the trade yourself, update it with /set-balance?amount=..."}
 
@@ -276,7 +292,13 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         if not settings.telegram_bot_token:
             return {"status": "not_configured", "help": "Set TELEGRAM_BOT_TOKEN first (from @BotFather)."}
         tg = getattr(notifier, "telegram", None) or TelegramSender(settings.telegram_bot_token, "")
-        res = tg.get_updates()
+        # Ask for normal messages explicitly (the alarm poll narrows allowed_updates to button taps)
+        # and never pass an offset, so nothing is confirmed/consumed here.
+        if hasattr(tg, "get_updates_filtered"):
+            res = tg.get_updates_filtered(offset=None, allowed_updates=["message", "channel_post", "edited_message"],
+                                          timeout=0)
+        else:
+            res = tg.get_updates()
         if not res.get("ok"):
             return {"status": "failed", "error": res.get("error"), "http_status": res.get("http_status")}
         chats = {}
@@ -289,6 +311,70 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         return {"status": "ok", "chats": list(chats.values()),
                 "help": "Open your bot in Telegram, send it any message (e.g. /start), then reload this page. "
                         "Copy chat_id into TELEGRAM_CHAT_ID in Render."}
+
+    # ------------------------------------------------------------------ Got it alarm
+    def _test_alarm():
+        if not alarm.enabled():
+            return {"status": "not_available",
+                    "alarm_enabled": settings.alarm_enabled,
+                    "telegram_configured": bool(settings.telegram_bot_token and settings.telegram_chat_id),
+                    "dry_run": settings.dry_run,
+                    "help": "Needs ALARM_ENABLED=true (default), TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, "
+                            "Telegram in ALERT_CHANNELS, and DRY_RUN=false."}
+        text = chr(10).join([
+            "\u2014" * 16,
+            "\U0001F534 <b>SELL \u2014 TEST ALARM</b>",
+            "Entry: <b>4012.50</b>",
+            "SL: <b>4022.50</b> (risk <b>$50</b>)",
+            "Target: <b>3967.50</b> (+4.5R)",
+            "Lot: <b>0.05</b> \u00b7 Max hold: <b>15-12 14:05</b>",
+        ])
+        with store.lock:
+            res = alarm.send_actionable(text, "urgent", "test", None, telegram_only=True)
+        tg_ok = ((res.get("channels") or {}).get("telegram") or {}).get("ok")
+        return {"status": "sent" if tg_ok else "failed", "result": res, "alarm": alarm.status(),
+                "help": "Tap nothing yet: the alert repeats about every %g s (on each cron /scan) for up to %g min. "
+                        "Tap \u2705 Got it to stop it. Only Telegram gets the button and reminders; "
+                        "this test does not send ntfy." % (settings.alarm_repeat_seconds, settings.alarm_max_minutes)}
+
+    @app.get("/telegram-test-alarm")
+    def telegram_test_alarm_get(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return _test_alarm()
+
+    @app.post("/telegram-test-alarm")
+    def telegram_test_alarm_post(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return _test_alarm()
+
+    @app.get("/alarm-stop")
+    def alarm_stop_get(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return alarm.stop()
+
+    @app.post("/alarm-stop")
+    def alarm_stop_post(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return alarm.stop()
+
+    @app.post("/telegram-webhook")
+    async def telegram_webhook(request: Request,
+                               x_telegram_bot_api_secret_token: str | None = Header(default=None)):
+        expected = settings.telegram_webhook_secret
+        if not expected or not hmac.compare_digest(x_telegram_bot_api_secret_token or "", expected):
+            raise HTTPException(status_code=403, detail="Missing or wrong Telegram webhook secret")
+        try:
+            update = await request.json()
+        except Exception:
+            return {"ok": True, "status": "ignored"}
+        cq = update.get("callback_query") if isinstance(update, dict) else None
+        if not cq:
+            return {"ok": True, "status": "ignored"}
+        try:
+            return {"ok": True, **alarm.handle_callback(cq)}
+        except Exception as exc:
+            log.warning("Webhook callback failed: %s", exc)
+            return {"ok": True, "status": "error"}
 
     return app
 

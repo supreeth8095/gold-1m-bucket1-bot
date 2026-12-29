@@ -28,6 +28,7 @@ class Scanner:
         self.store = store
         self.client = client
         self.notifier = notifier
+        self.alarm = None  # set by main.create_app (Got it alarm)
         self.params = settings.params()
 
     # ------------------------------------------------------------------ helpers
@@ -76,7 +77,13 @@ class Scanner:
             return "Paused till Mon 00:00 UTC (−%gR week)" % self.s.max_weekly_loss_r
         return None
 
-    def _send(self, text: str, priority: str = "urgent") -> dict:
+    def _send(self, text: str, priority: str = "urgent", alarm_kind: str | None = None,
+              trade: dict | None = None) -> dict:
+        if alarm_kind and self.alarm is not None:
+            try:
+                return self.alarm.send_actionable(text, priority, alarm_kind, trade)
+            except Exception:
+                log.exception("Alarm send failed; sending the normal alert")
         if hasattr(self.notifier, "send_alert"):
             return self.notifier.send_alert(text, priority=priority)
         return self.notifier.send(al.heading(text), al.plain(text), {"Priority": priority})
@@ -121,10 +128,13 @@ class Scanner:
         ev = {"event": "trade_closed", "side": trade["side"], "result": ex["result"],
               "exit_price": ex["exit_price"], "exit_bar_utc": iso(ex["exit_bar_ms"]),
               "net_r": round(net_r, 2), "net_pnl_usd": net_pnl, "balance": bal_after}
+        if self.alarm is not None:
+            self.alarm.trade_closed(trade)  # the trade is over: stop its unacknowledged reminders
         if self.s.notify_on_close and not trade.get("suppress_alerts"):
             text = al.close_message(trade, closed, self._pause_note(close_ms))
             # 72h / dead-trade exits ask the user to act -> urgent; normal SL/trail closes -> high
-            ev["notification"] = self._send(text, "urgent" if ex["result"] in ("TIME", "DEAD") else "high")
+            kind = {"TIME": "close_time", "DEAD": "close_dead"}.get(ex["result"])
+            ev["notification"] = self._send(text, "urgent" if kind else "high", kind, trade)
         events.append(ev)
         log.info("Active trade closed: %s %s pnl %.2f", trade["side"], ex["result"], net_pnl)
 
@@ -387,7 +397,7 @@ class Scanner:
                     trade["suppress_alerts"] = True
                 events.append({"event": "v2_signal_stale_not_pushed", **rec})
             else:
-                sent = self._send(al.new_trade_message(trade), "urgent")
+                sent = self._send(al.new_trade_message(trade), "urgent", "new_trade", trade)
                 rec["alert"] = sent
                 signal_fired = True
                 events.append({"event": "v2_signal", **rec})
@@ -431,5 +441,5 @@ class Scanner:
         ev = {"event": "trail_sl_moved" if was_active else "trail_activated", "side": trade["side"],
               "current_sl": round(trade["current_sl"], 3), "best_price": round(trade["best_price"], 3)}
         if self.s.notify_on_trail and not trade.get("suppress_alerts"):
-            ev["notification"] = self._send(al.move_sl_message(trade), "urgent")
+            ev["notification"] = self._send(al.move_sl_message(trade), "urgent", "move_sl", trade)
         events.append(ev)

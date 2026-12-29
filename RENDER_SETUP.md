@@ -35,10 +35,11 @@ If you replace an existing service instead of creating a new one, check its exis
 variables, because values saved on Render override the defaults in the code.
 
 ## 4. Check it
-1. Open `/health` on your new v3 address. Check that it shows `"version": "3.0.0"` and
+1. Open `/health` on your new v3 address. Check that it shows `"version": "3.1.0"` and
    `"data_provider": "twelvedata"`.
 2. Open `/telegram-test` to check Telegram alerts.
-3. Open `/scan`. On weekends or during skipped hours with no open trade, `"status": "skipped"`
+3. Open `/telegram-test-alarm` to try the ✅ Got it alarm (README section 3b).
+4. Open `/scan`. On weekends or during skipped hours with no open trade, `"status": "skipped"`
    is normal. If you call `/scan` twice within about 2 minutes, `"status": "throttled"` is normal.
 
 ## 5. cron-job.org

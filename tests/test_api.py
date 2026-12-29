@@ -77,7 +77,7 @@ def test_health_and_root(tmp_path):
         r = tc.get(path)
         assert r.status_code == 200
         j = r.json()
-        assert j["status"] == "running" and j["version"] == "3.0.0"
+        assert j["status"] == "running" and j["version"] == "3.1.0"
         assert "daily_trend" in j
         assert j["account"]["balance"] == 5000.0
         assert j["active_trade"] is None
