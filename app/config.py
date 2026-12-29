@@ -1,4 +1,4 @@
-"""Environment-variable configuration (Gold Wick Sniper v2)."""
+"""Environment-variable configuration (Gold Wick Sniper v3)."""
 from __future__ import annotations
 
 import os
@@ -75,14 +75,18 @@ class Settings:
     oanda_base_url: str = ""   # optional override (testing); normally derived from OANDA_ENV
     catchup_max_minutes: int = 180
     stale_alert_minutes: int = 3
+    # Twelve Data scans about every 2 minutes and its candles can arrive slightly late.
+    twelvedata_stale_alert_minutes: int = 5
     # v2 strategy
     touch_zone_pct: float = 0.0012
     sl_buffer_pct: float = 0.0018
     min_risk_usd: float = 1.0
     min_risk_pct: float = 0.0005
     max_risk_usd: float = 20.0
+    # Stop new entries after this many losing trades close on the same UTC day. 0 = disabled.
+    max_daily_losses: int = 2
     skip_utc_hours: set[int] = field(default_factory=lambda: {0, 1, 2, 3, 4, 5, 6})
-    trail_trigger_r: float = 3.0
+    trail_trigger_r: float = 4.5
     trail_dist_r: float = 1.0
     trail_notify_step_r: float = 0.5
     spread_usd: float = 0.32
@@ -91,6 +95,20 @@ class Settings:
     risk_pct: float = 0.01
     min_lot_size: float = 0.01
     lot_step: float = 0.01
+    # v3
+    atr_trail_mult: float = 2.0
+    hold_bars: int = 4320
+    dead_trade_bars: int = 1080
+    dead_trade_mfe_r: float = 1.0
+    max_daily_loss_r: float = 2.0     # stop new entries for the UTC day at -2R (0 = off)
+    max_weekly_loss_r: float = 5.0    # stop new entries for the UTC week (Mon start) at -5R (0 = off)
+    dd_throttle: bool = False        # optional: 0.5x risk while balance > 15% below peak
+    dd_throttle_pct: float = 0.15
+    dd_throttle_mult: float = 0.5
+    trail_alert_min_points: float = 5.0
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    alert_channels: tuple[str, ...] = ("telegram", "ntfy")
 
     def params(self) -> V2Params:
         return V2Params(
@@ -160,6 +178,14 @@ class Settings:
         s.min_risk_usd = _float(e, "MIN_RISK_USD", s.min_risk_usd)
         s.min_risk_pct = _float(e, "MIN_RISK_PCT", s.min_risk_pct)
         s.max_risk_usd = _float(e, "MAX_RISK_USD", s.max_risk_usd)
+        try:
+            raw_cap = (e.get("MAX_DAILY_LOSSES") or "").strip()
+            if raw_cap:
+                cap = int(raw_cap)
+                if cap >= 0:
+                    s.max_daily_losses = cap
+        except ValueError:
+            pass  # invalid value: keep the safe default of 2
         s.skip_utc_hours = _hours(e.get("SKIP_UTC_HOURS"))
         s.trail_trigger_r = _float(e, "TRAIL_TRIGGER_R", s.trail_trigger_r)
         s.trail_dist_r = _float(e, "TRAIL_DIST_R", s.trail_dist_r)
@@ -169,4 +195,15 @@ class Settings:
         s.risk_pct = _float(e, "RISK_PCT", s.risk_pct)
         s.min_lot_size = _float(e, "MIN_LOT_SIZE", s.min_lot_size)
         s.lot_step = _float(e, "LOT_STEP", s.lot_step)
+        s.atr_trail_mult = _float(e, "ATR_TRAIL_MULT", s.atr_trail_mult)
+        s.max_daily_loss_r = max(0.0, _float(e, "MAX_DAILY_LOSS_R", s.max_daily_loss_r))
+        s.max_weekly_loss_r = max(0.0, _float(e, "MAX_WEEKLY_LOSS_R", s.max_weekly_loss_r))
+        s.dd_throttle = _bool(e.get("DD_THROTTLE"), False)
+        s.trail_alert_min_points = max(0.0, _float(e, "TRAIL_ALERT_MIN_POINTS", s.trail_alert_min_points))
+        s.telegram_bot_token = (e.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        s.telegram_chat_id = (e.get("TELEGRAM_CHAT_ID") or "").strip()
+        raw_ch = (e.get("ALERT_CHANNELS") or "").strip().lower()
+        if raw_ch:
+            ch = tuple(c.strip() for c in raw_ch.replace(";", ",").split(",") if c.strip() in ("telegram", "ntfy"))
+            s.alert_channels = ch or ("telegram", "ntfy")
         return s

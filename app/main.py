@@ -1,17 +1,20 @@
-"""FastAPI web service for the Gold Wick Sniper v2 1-minute Gold alert bot."""
+"""FastAPI web service for the Gold Wick Sniper v3 1-minute Gold alert bot."""
 from __future__ import annotations
 
+import html
 import hmac
+import json
 import logging
 import os
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import __version__
 from .config import Settings
 from .market_data import MarketDataError, build_market_client
+from .alerts import AlertRouter, TelegramSender
 from .notifier import Notifier, ist_str
 from .scanner import Scanner, now_ms
 from .state import StateStore
@@ -38,10 +41,13 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
     client = client or build_market_client(settings, on_call=count_api_call)
     if getattr(client, "provider", "") == "twelvedata" and getattr(client, "on_call", None) is None:
         client.on_call = count_api_call
-    notifier = notifier or Notifier(settings.ntfy_base_url, settings.ntfy_topic, settings.dry_run)
+    if notifier is None or isinstance(notifier, Notifier):
+        ntfy = notifier or Notifier(settings.ntfy_base_url, settings.ntfy_topic, settings.dry_run)
+        telegram = TelegramSender(settings.telegram_bot_token, settings.telegram_chat_id, settings.http_timeout)
+        notifier = AlertRouter(ntfy, telegram, settings.alert_channels, settings.dry_run)
     scanner = Scanner(settings, store, client, notifier)
 
-    app = FastAPI(title="Gold Wick Sniper v2 (1M Alert Bot)", version=__version__)
+    app = FastAPI(title="Gold Wick Sniper v3 (1M Alert Bot)", version=__version__)
     app.state.settings = settings
     app.state.store = store
     app.state.scanner = scanner
@@ -58,8 +64,9 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         now = now_ms()
         st = store.state
         daily = st.get("daily_trend") or {"daily_trend": "UNKNOWN (run /scan once)"}
+        daily_losses = store.get_daily_losses(datetime.fromtimestamp(now / 1000, tz=timezone.utc))
         return {
-            "service": "Gold Wick Sniper v2 (1M Alert Bot)",
+            "service": "Gold Wick Sniper v3 (1M Alert Bot)",
             "version": __version__,
             "status": "running",
             "now_utc": iso(now),
@@ -77,6 +84,14 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
             "daily_bar_utc": daily.get("daily_bar_utc"),
             "skip_utc_hours": sorted(settings.skip_utc_hours),
             "max_risk_usd": settings.max_risk_usd,
+            "max_daily_losses": settings.max_daily_losses,
+            "daily_losses_today": daily_losses,
+            "daily_loss_cap_hit": bool(settings.max_daily_losses > 0 and daily_losses >= settings.max_daily_losses),
+            "alert_channels_active": notifier.active_channels() if hasattr(notifier, "active_channels") else ["ntfy"],
+            "telegram_configured": bool(settings.telegram_bot_token and settings.telegram_chat_id),
+            "dd_throttle": settings.dd_throttle,
+            "max_hold_bars": settings.hold_bars,
+            "dead_trade_bars": settings.dead_trade_bars,
             "account": scanner.account_summary(),
             "active_trade": st.get("active_trade"),
             "last_scan": st.get("last_scan"),
@@ -100,8 +115,39 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         return payload
 
     @app.get("/")
-    def root():
-        return provider_payload()
+    def root(format: str | None = Query(default=None)):
+        payload = provider_payload()
+        if (format or "").lower() != "html":
+            return payload  # default stays JSON for existing clients
+        if payload["max_daily_losses"] == 0:
+            cap_text = "Daily loss cap is disabled"
+        elif payload["daily_loss_cap_hit"]:
+            cap_text = "Paused until 00:00 UTC (5:30 AM IST)"
+        else:
+            cap_text = "New trades allowed"
+        rows = [
+            ("Losses closed today (UTC)", payload["daily_losses_today"]),
+            ("Maximum daily losses", payload["max_daily_losses"]),
+            ("Daily loss cap hit", "Yes" if payload["daily_loss_cap_hit"] else "No"),
+            ("New entries", cap_text),
+            ("Symbol", payload["symbol"]),
+            ("Daily trend", payload["daily_trend"]),
+            ("Balance", payload["account"]["balance"]),
+        ]
+        table = "".join("<tr><th>%s</th><td>%s</td></tr>" % (html.escape(str(k)), html.escape(str(v)))
+                        for k, v in rows)
+        page = (
+            '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            "<title>Gold Wick Sniper v3</title>"
+            "<style>body{font-family:sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem}"
+            "th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ddd}pre{overflow:auto}</style>"
+            "</head><body><h1>Gold Wick Sniper v3</h1><table>" + table + "</table>"
+            '<p><a href="/?format=json">View JSON</a></p><details><summary>Full status</summary><pre>'
+            + html.escape(json.dumps(payload, indent=2, default=str))
+            + "</pre></details></body></html>"
+        )
+        return HTMLResponse(page)
 
     @app.get("/health")
     def health():
@@ -127,9 +173,9 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         return _scan(_truthy(force))
 
     def _test_alert():
-        title = "\U0001F514 Gold Wick Sniper v2 \u00b7 Test Alert"
-        body = ("This is a test push from your Gold Wick Sniper v2 alert bot.\n"
-                "Time: %s\nIf you can read this, ntfy alerts are working." % ist_str(now_ms()))
+        title = "\U0001F514 Gold Wick Sniper v3 \u00b7 Test Alert"
+        body = ("This is a test push from your Gold Wick Sniper v3 alert bot.\n"
+                "Time: %s\nIf you can read this, alerts are working." % ist_str(now_ms()))
         res = notifier.send(title, body, {"Title": title, "Tags": "bell"})
         return {"status": "sent" if res.get("ok") else "failed", "dry_run": settings.dry_run, "result": res}
 
@@ -198,6 +244,51 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
     def reset_balance_get(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
         check_secret(secret, x_scan_secret)
         return _reset_balance()
+
+    def _telegram_test():
+        tg = getattr(notifier, "telegram", None)
+        if tg is None or not tg.configured:
+            return {"status": "not_configured",
+                    "telegram_bot_token_set": bool(settings.telegram_bot_token),
+                    "telegram_chat_id_set": bool(settings.telegram_chat_id),
+                    "help": "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. See /telegram-chat-id and README."}
+        text = chr(10).join(["🔔 <b>Gold Wick Sniper v3 · Telegram test</b>",
+                                     "Time: <b>%s</b>" % ist_str(now_ms()),
+                                     "If you can read this, Telegram alerts are working."])
+        if settings.dry_run:
+            return {"status": "dry_run", "dry_run": True, "preview": text}
+        res = tg.send_html(text)
+        return {"status": "sent" if res.get("ok") else "failed", "result": res}
+
+    @app.get("/telegram-test")
+    def telegram_test_get(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return _telegram_test()
+
+    @app.post("/telegram-test")
+    def telegram_test_post(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        return _telegram_test()
+
+    @app.get("/telegram-chat-id")
+    def telegram_chat_id(secret: str | None = Query(default=None), x_scan_secret: str | None = Header(default=None)):
+        check_secret(secret, x_scan_secret)
+        if not settings.telegram_bot_token:
+            return {"status": "not_configured", "help": "Set TELEGRAM_BOT_TOKEN first (from @BotFather)."}
+        tg = getattr(notifier, "telegram", None) or TelegramSender(settings.telegram_bot_token, "")
+        res = tg.get_updates()
+        if not res.get("ok"):
+            return {"status": "failed", "error": res.get("error"), "http_status": res.get("http_status")}
+        chats = {}
+        for upd in (res.get("data") or {}).get("result", []) or []:
+            msg = upd.get("message") or upd.get("channel_post") or upd.get("edited_message") or {}
+            chat = msg.get("chat") or {}
+            if "id" in chat:
+                chats[str(chat["id"])] = {"chat_id": chat["id"], "type": chat.get("type"),
+                                          "name": chat.get("title") or chat.get("username") or chat.get("first_name")}
+        return {"status": "ok", "chats": list(chats.values()),
+                "help": "Open your bot in Telegram, send it any message (e.g. /start), then reload this page. "
+                        "Copy chat_id into TELEGRAM_CHAT_ID in Render."}
 
     return app
 

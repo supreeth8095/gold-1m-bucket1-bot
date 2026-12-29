@@ -19,10 +19,10 @@ from .strategy import DAY_MS, H4_MS, HOUR_MS, MIN_MS, drop_unclosed
 
 log = logging.getLogger("wicksniper.data")
 
-M1_BARS = 1600     # > 1440 so a 24h-old open trade can always be replayed from its entry bar
+M1_BARS = 4999     # v3: > 4320 so a 72h-old open trade can always be replayed from its entry bar
 H1_BARS = 30
 H4_BARS = 200
-D1_BARS = 220      # ~150 weekdays of Daily candles for EMA20/EMA50
+D1_BARS = 450      # v3: ~320 weekdays of Daily candles so EMA200 / ADX14 are warmed up
 
 
 class MarketDataError(RuntimeError):

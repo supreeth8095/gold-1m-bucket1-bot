@@ -85,7 +85,8 @@ def trail_message(trade: dict) -> tuple[str, str, dict]:
     return title, "\n".join(lines), {"Title": title, "Priority": "high", "Tags": "arrows_counterclockwise"}
 
 
-def close_message(trade: dict, closed: dict) -> tuple[str, str, dict]:
+def close_message(trade: dict, closed: dict, daily_losses_today: int = 0,
+                  max_daily_losses: int = 0) -> tuple[str, str, dict]:
     """Trade closed alert. closed: result, exit_price, net_r, net_pnl_usd, balance_after."""
     res = closed["result"]
     how = {"TRAIL": "Trailing SL", "SL": "Stop Loss", "TIME": "24h max hold"}.get(res, res)
@@ -98,6 +99,9 @@ def close_message(trade: dict, closed: dict) -> tuple[str, str, dict]:
         "\U0001F4B0 P&L: %s (%+.1fR)" % (_signed_money(pnl), net_r),
         "\U0001F3E6 New Balance: %s" % _money(closed["balance_after"]),
     ]
+    if max_daily_losses > 0 and daily_losses_today >= max_daily_losses:
+        lines.append("Daily cap hit (%d/%d losses) — paused until 00:00 UTC (5:30 AM IST)"
+                     % (daily_losses_today, max_daily_losses))
     headers = {"Title": title, "Priority": "default", "Tags": "white_check_mark" if pnl > 0 else "x"}
     return title, "\n".join(lines), headers
 

@@ -27,7 +27,7 @@ def h1_from(m1):
 def make_short_setup(prev1h_color="RED", wick_ok=True, trend="DOWN"):
     """30 flat hours (price 2000), then hour 30 contains c1/c2 forming a SHORT at 1H high 2010."""
     m1 = flat_history(30)
-    idx = 20 * 60 + 10
+    idx = 28 * 60 + 10
     m1[idx] = bar(m1[idx]["t"], 2000, 2010.0, 1999.5, 2000)
     t_next = m1[-1]["t"] + MIN_MS
     c1 = bar(t_next, 2009.0, 2011.0, 2006.0, 2006.5)
@@ -54,7 +54,7 @@ def make_short_setup(prev1h_color="RED", wick_ok=True, trend="DOWN"):
 
 def make_long_setup(prev1h_color="GREEN", wick_ok=True, trend="UP"):
     m1 = flat_history(30)
-    idx = 20 * 60 + 10
+    idx = 28 * 60 + 10
     m1[idx] = bar(m1[idx]["t"], 2000, 2000.5, 1990.0, 2000)
     t_next = m1[-1]["t"] + MIN_MS
     c1 = bar(t_next, 1991.0, 1994.0, 1989.0, 1993.5)
@@ -87,7 +87,7 @@ def make_h4(trend, end_before, n=200):
     return out
 
 
-def make_daily(trend="DOWN", before_ms=T0, n=120, include_weekends=True):
+def make_daily(trend="DOWN", before_ms=T0, n=320, include_weekends=False):
     """n weekday daily candles ending before the UTC day of before_ms (plus weekend candles if asked)."""
     day0 = (before_ms // DAY_MS) * DAY_MS
     out = []

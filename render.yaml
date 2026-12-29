@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: gold-wick-sniper
+    name: gold-wick-sniper-v3
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
@@ -27,6 +27,10 @@ services:
         value: "0.01"
       - key: MAX_RISK_USD
         value: "20"
+      # Optional: MAX_DAILY_LOSSES=2 is the built-in default and is on automatically.
+      # Existing Render services need no environment variable change. 0 disables the daily cap.
+      - key: MAX_DAILY_LOSSES
+        value: "2"
       - key: DRY_RUN
         value: "false"
       - key: STATE_FILE
@@ -56,3 +60,13 @@ services:
       # Optional: set a secret in the Render dashboard, then add ?secret=... to the cron-job.org URL
       - key: SCAN_SECRET
         sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: ALERT_CHANNELS
+        value: "telegram,ntfy"
+      - key: TRAIL_ALERT_MIN_POINTS
+        value: "5.0"
+      - key: DD_THROTTLE
+        value: "false"

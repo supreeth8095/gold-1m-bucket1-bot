@@ -77,7 +77,7 @@ def test_health_and_root(tmp_path):
         r = tc.get(path)
         assert r.status_code == 200
         j = r.json()
-        assert j["status"] == "running" and j["version"] == "2.0.0"
+        assert j["status"] == "running" and j["version"] == "3.0.0"
         assert "daily_trend" in j
         assert j["account"]["balance"] == 5000.0
         assert j["active_trade"] is None
@@ -100,10 +100,11 @@ def test_scan_fires_v2_short_once_with_emoji_alert(tmp_path, monkeypatch):
     p = posts[0]
     assert session.posts[0]["url"] == "https://ntfy.sh/"
     assert p["topic"] == "unit-test-topic"
-    assert p["title"] == "\U0001F534 Gold Wick Sniper v2 \u00b7 SELL"
-    for word in ("\U0001F4CD Entry", "\U0001F6E1\uFE0F Stop Loss", "\u2696\uFE0F Lot Size", "\U0001F680 Trail starts",
-                 "Max hold: 24h", "Daily trend: DOWN"):
+    assert p["title"] == "\U0001F534 SELL \u2014 Trade 1 of 08-12-26"
+    for word in ("Entry: 2003.50", "SL: 2013.62", "Target: ", "(+4.5R)", "Lot: "):
         assert word in p["message"], p["message"]
+    assert p["message"].startswith("\u2014" * 16)
+    assert p["priority"] == 5
 
     j2 = scan(tc, client, monkeypatch).json()
     assert j2["status"] == "already_scanned_this_minute"
@@ -160,26 +161,35 @@ def test_trail_activation_alert_antispam_and_close_updates_balance(tmp_path, mon
     scan(tc, client, monkeypatch)
     assert len(session.posts) == 1
 
-    # reaches +3R -> trail active alert
+    # +3R is not enough any more (v3 trail starts at +4.5R)
     _append(client, entry, entry, entry - 3.0 * risk, entry - 3.0 * risk + 0.2)
-    j = scan(tc, client, monkeypatch).json()
+    scan(tc, client, monkeypatch)
+    assert store.state["active_trade"]["trail_active"] is False
+    assert len(session.posts) == 1
+
+    # reaches +4.5R -> chandelier trail active alert
+    _append(client, entry - 3.0 * risk, entry - 3.0 * risk, entry - 4.5 * risk, entry - 4.4 * risk)
+    scan(tc, client, monkeypatch)
     tr = store.state["active_trade"]
     assert tr["trail_active"] is True
-    assert tr["current_sl"] == pytest.approx(entry - 2.0 * risk)
+    atr = tr["trail_atr4h"]
+    assert tr["current_sl"] == pytest.approx(entry - 4.5 * risk + 2.0 * atr)
     posts = json_posts(session)
     assert len(posts) == 2
-    assert posts[1]["title"] == "\U0001F504 Gold Wick Sniper v2 \u00b7 MOVE SL"
-    assert "Move SL to" in posts[1]["message"] and "(+2.0R locked)" in posts[1]["message"]
+    assert posts[1]["title"] == "🔄 MOVE SL — Trade 1 of 08-12-26"
+    assert posts[1]["message"].startswith("🔄 MOVE SL")
+    assert posts[1]["priority"] == 5
 
-    # improves by only 0.3R -> no alert (anti-spam)
-    best = entry - 3.3 * risk
+    # improves by less than 5 points -> no alert (anti-spam)
+    sl_now = tr["current_sl"]
+    best = entry - 4.5 * risk - 3.0
     _append(client, best + 1, best + 1, best, best + 0.5)
     scan(tc, client, monkeypatch)
     assert len(session.posts) == 2
-    assert store.state["active_trade"]["current_sl"] == pytest.approx(best + risk)
+    assert store.state["active_trade"]["current_sl"] < sl_now
 
-    # improves to +0.6R beyond last notified -> alert
-    best = entry - 3.6 * risk
+    # improves by >= 5 points -> alert
+    best = best - 8.0
     _append(client, best + 1, best + 1, best, best + 0.5)
     scan(tc, client, monkeypatch)
     assert len(session.posts) == 3
@@ -187,7 +197,7 @@ def test_trail_activation_alert_antispam_and_close_updates_balance(tmp_path, mon
     # trail hit
     sl = store.state["active_trade"]["current_sl"]
     _append(client, sl - 0.5, sl + 0.3, sl - 0.6, sl)
-    j = scan(tc, client, monkeypatch).json()
+    scan(tc, client, monkeypatch)
     assert store.state["active_trade"] is None
     closed = store.state["last_closed_trade"]
     assert closed["result"] == "TRAIL"
@@ -197,9 +207,10 @@ def test_trail_activation_alert_antispam_and_close_updates_balance(tmp_path, mon
     assert store.state["closed_trades_count"] == 1
     posts = json_posts(session)
     assert len(posts) == 4
-    assert "CLOSED" in posts[3]["title"] and posts[3]["title"].startswith("\u2705")
-    assert "SELL closed by Trailing SL" in posts[3]["message"]
-    assert "New Balance" in posts[3]["message"]
+    assert "CLOSED" in posts[3]["title"] and posts[3]["title"].startswith("✅")
+    assert posts[3]["message"].startswith("✅ CLOSED — Trade 1 of 08-12-26")
+    assert "Balance: $" in posts[3]["message"]
+    assert posts[3]["message"].endswith("—" * 16)
 
 
 def test_stop_loss_close_loss_alert(tmp_path, monkeypatch):
@@ -212,23 +223,25 @@ def test_stop_loss_close_loss_alert(tmp_path, monkeypatch):
     assert closed["result"] == "SL"
     assert store.state["balance"] < 5000
     last = json_posts(session)[-1]
-    assert last["title"].startswith("\u274C") and "Stop Loss" in last["message"]
+    assert last["title"].startswith("\u274C") and "CLOSED" in last["message"]
+    assert last["message"].endswith("—" * 16)
 
 
-def test_time_exit_24h(tmp_path, monkeypatch):
+def test_dead_trade_exit_after_1080_bars(tmp_path, monkeypatch):
     tc, client, session, store = build(tmp_path)
     scan(tc, client, monkeypatch)
     tr = store.state["active_trade"]
     e = tr["entry"]
-    for _ in range(1440):
+    for _ in range(1080):
         _append(client, e, e + 0.3, e - 0.3, e + 0.1)
-    # catch-up is capped at 180 minutes per scan; call repeatedly
     for _ in range(10):
         scan(tc, client, monkeypatch)
         if store.state["active_trade"] is None:
             break
-    assert store.state["last_closed_trade"]["result"] == "TIME"
-    assert store.state["last_closed_trade"]["bars_held"] == 1440
+    assert store.state["last_closed_trade"]["result"] == "DEAD"
+    assert store.state["last_closed_trade"]["bars_held"] == 1080
+    last = json_posts(session)[-1]
+    assert "DEAD TRADE" in last["title"] and last["priority"] == 5
 
 
 def test_notify_on_close_false(tmp_path, monkeypatch):

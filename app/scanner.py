@@ -1,4 +1,4 @@
-"""One scan cycle (v2): manage the open trade (trailing SL, 24h exit), evaluate new closed 1M bars,
+"""One scan cycle (v3): manage the open trade (4H-ATR trail, dead trade, 72h exit), evaluate new closed 1M bars,
 alert on v2 signals with 1% dynamic lot sizing, update the paper balance on close."""
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import math
 import time
 from datetime import datetime, timezone
 
+from . import alerts as al
 from . import notifier as nt
 from .config import Settings
-from .strategy import (MIN_MS, MarketContext, advance_trade, evaluate_c2, iso, new_trade_state, profit_r,
-                       size_position)
+from .strategy import (MIN_MS, MarketContext, advance_trade, evaluate_c2, iso, max_hold_estimate_ms,
+                       new_trade_state, profit_r, size_position)
 
 log = logging.getLogger("wicksniper.scan")
 
@@ -30,9 +31,55 @@ class Scanner:
         self.params = settings.params()
 
     # ------------------------------------------------------------------ helpers
+    def dd_throttle_active(self) -> bool:
+        if not self.s.dd_throttle:
+            return False
+        st = self.store.state
+        bal = float(st.get("balance", self.s.account_balance))
+        peak = float(st.get("peak_balance", bal) or 0.0)
+        return peak > 0 and (peak - bal) / peak >= self.s.dd_throttle_pct - 1e-12
+
     def sizing(self, risk_pts: float) -> dict:
         bal = float(self.store.state.get("balance", self.s.account_balance))
-        return size_position(bal, risk_pts, self.s.risk_pct, self.s.min_lot_size, self.s.lot_step)
+        pct = self.s.risk_pct * (self.s.dd_throttle_mult if self.dd_throttle_active() else 1.0)
+        out = size_position(bal, risk_pts, pct, self.s.min_lot_size, self.s.lot_step)
+        out["dd_throttle_active"] = self.dd_throttle_active()
+        return out
+
+    # ------------------------------------------------------------------ v3 circuit breakers (-2R day, -5R week)
+    def _r_caps(self, when_ms: int) -> dict:
+        d_r, w_r = self.store.r_sums(when_ms)
+        day_hit = self.s.max_daily_loss_r > 0 and d_r <= -abs(self.s.max_daily_loss_r) + 1e-9
+        week_hit = self.s.max_weekly_loss_r > 0 and w_r <= -abs(self.s.max_weekly_loss_r) + 1e-9
+        return {"daily_r": round(d_r, 3), "weekly_r": round(w_r, 3),
+                "daily_r_cap_hit": day_hit, "weekly_r_cap_hit": week_hit}
+
+    def _entries_paused(self, when_ms: int) -> str | None:
+        dt = datetime.fromtimestamp(when_ms / 1000, tz=timezone.utc)
+        if self._daily_cap_hit(dt):
+            return "daily_loss_cap"
+        caps = self._r_caps(when_ms)
+        if caps["daily_r_cap_hit"]:
+            return "daily_r_cap"
+        if caps["weekly_r_cap_hit"]:
+            return "weekly_r_cap"
+        return None
+
+    def _pause_note(self, close_ms: int) -> str | None:
+        dt = datetime.fromtimestamp(close_ms / 1000, tz=timezone.utc)
+        if self._daily_cap_hit(dt):
+            return "Paused till 00:00 UTC (%d losses)" % self.store.get_daily_losses(dt)
+        caps = self._r_caps(close_ms)
+        if caps["daily_r_cap_hit"]:
+            return "Paused till 00:00 UTC (−%gR day)" % self.s.max_daily_loss_r
+        if caps["weekly_r_cap_hit"]:
+            return "Paused till Mon 00:00 UTC (−%gR week)" % self.s.max_weekly_loss_r
+        return None
+
+    def _send(self, text: str, priority: str = "urgent") -> dict:
+        if hasattr(self.notifier, "send_alert"):
+            return self.notifier.send_alert(text, priority=priority)
+        return self.notifier.send(al.heading(text), al.plain(text), {"Priority": priority})
 
     def account_summary(self) -> dict:
         st = self.store.state
@@ -64,43 +111,40 @@ class Scanner:
                       balance_after=bal_after)
         st["active_trade"] = None
         st["last_closed_trade"] = closed
+        # Match the backtest: the loss belongs to the UTC day of the exit bar's close.
+        close_ms = ex["exit_bar_ms"] + MIN_MS
+        close_time = datetime.fromtimestamp(close_ms / 1000, tz=timezone.utc)
+        self.store.record_closed_result(close_ms, net_r)
+        if net_r < 0:
+            self.store.record_closed_trade_outcome(close_time, net_r)
+        self.store.save()
         ev = {"event": "trade_closed", "side": trade["side"], "result": ex["result"],
               "exit_price": ex["exit_price"], "exit_bar_utc": iso(ex["exit_bar_ms"]),
               "net_r": round(net_r, 2), "net_pnl_usd": net_pnl, "balance": bal_after}
-        if self.s.notify_on_close:
-            title, body, headers = nt.close_message(trade, closed)
-            ev["notification"] = self.notifier.send(title, body, headers)
+        if self.s.notify_on_close and not trade.get("suppress_alerts"):
+            text = al.close_message(trade, closed, self._pause_note(close_ms))
+            # 72h / dead-trade exits ask the user to act -> urgent; normal SL/trail closes -> high
+            ev["notification"] = self._send(text, "urgent" if ex["result"] in ("TIME", "DEAD") else "high")
         events.append(ev)
         log.info("Active trade closed: %s %s pnl %.2f", trade["side"], ex["result"], net_pnl)
 
-    def _manage_active(self, m1: list[dict], events: list) -> None:
+    def _advance(self, trade: dict, m1: list[dict], ctx) -> dict | None:
+        atr_fn = ctx.atr4h_at if ctx is not None else None
+        return advance_trade(trade, m1, None, self.s.trail_trigger_r, self.s.trail_dist_r, atr4h_fn=atr_fn,
+                             atr_mult=self.s.atr_trail_mult, hold_bars=self.s.hold_bars,
+                             dead_bars=self.s.dead_trade_bars, dead_mfe_r=self.s.dead_trade_mfe_r)
+
+    def _manage_active(self, m1: list[dict], events: list, ctx=None) -> None:
         st = self.store.state
         trade = st.get("active_trade")
         if not trade:
             return
         was_active = bool(trade.get("trail_active"))
-        ex = advance_trade(trade, m1, None, self.s.trail_trigger_r, self.s.trail_dist_r)
+        ex = self._advance(trade, m1, ctx)
         if ex is not None:
             self._close_trade(trade, ex, events)
             return
-        if not trade.get("trail_active"):
-            return
-        risk = trade["risk"]
-        last_notified = trade.get("last_notified_sl")
-        notify = False
-        if not was_active or last_notified is None:
-            notify = True  # trail just turned on
-        else:
-            improved = (last_notified - trade["current_sl"]) if trade["side"] == "SHORT" else (trade["current_sl"] - last_notified)
-            notify = improved >= self.s.trail_notify_step_r * risk - 1e-9
-        if notify:
-            trade["last_notified_sl"] = trade["current_sl"]
-            ev = {"event": "trail_sl_moved" if was_active else "trail_activated", "side": trade["side"],
-                  "current_sl": round(trade["current_sl"], 3), "best_price": round(trade["best_price"], 3)}
-            if self.s.notify_on_trail:
-                title, body, headers = nt.trail_message(trade)
-                ev["notification"] = self.notifier.send(title, body, headers)
-            events.append(ev)
+        self._trail_notify(trade, was_active, events)
 
     # ------------------------------------------------------------------ main
     def scan(self, now: int | None = None, force: bool = False) -> dict:
@@ -117,25 +161,62 @@ class Scanner:
                 self.store.state["last_scan_epoch"] = now / 1000.0
                 self.store.save()
 
+    # ------------------------------------------------------------------ daily loss cap
+    def _daily_cap_hit(self, when) -> bool:
+        cap = self.s.max_daily_losses
+        return cap > 0 and self.store.get_daily_losses(when) >= cap
+
     # ------------------------------------------------------------------ credit-saving gates
     def _quiet_reason(self, now: int) -> str | None:
         """'weekend' / 'asia_session' when no new v2 signal can happen, else None."""
         dt = datetime.fromtimestamp(now / 1000, tz=timezone.utc)
         if dt.weekday() >= 5:
             return "weekend"
-        if dt.hour in self.s.skip_utc_hours:
-            return "asia_session"
+        if dt.hour in self.s.skip_utc_hours or dt.hour in (10, 11):
+            return "asia_session" if dt.hour in self.s.skip_utc_hours else "utc_10_11_skip"
         return None
 
     def _gate(self, now: int, force: bool) -> dict | None:
-        """Twelve Data only: skip (0 credits) on weekends/Asia when flat, and throttle scans."""
+        """Skip (0 credits) when the daily loss cap is hit; Twelve Data also skips weekends/Asia
+        when flat and throttles scans."""
+        now_utc = datetime.fromtimestamp(now / 1000, tz=timezone.utc)
+        paused = self._entries_paused(now) if self.store.state.get("active_trade") is None else None
+        if paused is not None and paused != "daily_loss_cap":
+            caps = self._r_caps(now)
+            return {
+                "version": "v3", "now_utc": iso(now), "now_ist": nt.ist_str(now),
+                "data_provider": self.s.data_provider, "symbol": self.s.symbol, "active_trade": None,
+                "status": paused + "_reached", "api_calls_made": 0, "signal_fired": False,
+                "daily_r": caps["daily_r"], "weekly_r": caps["weekly_r"],
+                "note": ("Daily -%gR stop reached - no new trades until 00:00 UTC." % self.s.max_daily_loss_r)
+                if paused == "daily_r_cap" else
+                ("Weekly -%gR stop reached - no new trades until Monday 00:00 UTC." % self.s.max_weekly_loss_r),
+            }
+        if paused == "daily_loss_cap":
+            losses = self.store.get_daily_losses(now_utc)
+            cap = self.s.max_daily_losses
+            return {
+                "version": "v3",
+                "now_utc": iso(now),
+                "now_ist": nt.ist_str(now),
+                "data_provider": self.s.data_provider,
+                "symbol": self.s.symbol,
+                "active_trade": None,
+                "status": "daily_loss_cap_reached",
+                "daily_losses_today": losses,
+                "max_daily_losses": cap,
+                "daily_loss_cap_hit": True,
+                "api_calls_made": 0,
+                "signal_fired": False,
+                "note": "Daily loss cap reached (%d/%d losses closed today) — paused until 00:00 UTC." % (losses, cap),
+            }
         if self.s.data_provider != "twelvedata":
             return None
         st = self.store.state
         has_trade = bool(st.get("active_trade"))
         quiet = self._quiet_reason(now)
         base = {
-            "version": "v2",
+            "version": "v3",
             "now_utc": iso(now),
             "now_ist": nt.ist_str(now),
             "data_provider": self.s.data_provider,
@@ -173,7 +254,7 @@ class Scanner:
         price = latest["c"]
         summary: dict = {
             "status": "ok",
-            "version": "v2",
+            "version": "v3",
             "now_utc": iso(now),
             "now_ist": nt.ist_str(now),
             "data_source": data.get("source"),
@@ -204,7 +285,7 @@ class Scanner:
         if not todo:
             summary["status"] = "already_scanned_this_minute"
             # still manage the open trade on the newest bar (idempotent: bars already checked are skipped)
-            self._manage_active(m1, events)
+            self._manage_active(m1, events, ctx)
         elif len(todo) > 1:
             summary["catchup_bars"] = len(todo)
 
@@ -216,7 +297,10 @@ class Scanner:
             trade = st.get("active_trade")
             if trade:
                 was_active = bool(trade.get("trail_active"))
-                ex = advance_trade(trade, m1[: k + 1], None, self.s.trail_trigger_r, self.s.trail_dist_r)
+                ex = advance_trade(trade, m1[: k + 1], None, self.s.trail_trigger_r, self.s.trail_dist_r,
+                                   atr4h_fn=ctx.atr4h_at, atr_mult=self.s.atr_trail_mult,
+                                   hold_bars=self.s.hold_bars, dead_bars=self.s.dead_trade_bars,
+                                   dead_mfe_r=self.s.dead_trade_mfe_r)
                 if ex is not None:
                     self._close_trade(trade, ex, events)
                 else:
@@ -232,8 +316,8 @@ class Scanner:
 
             # base signal -> cooldown consumed (even if v2 filters reject it), as in the backtest
             st["last_alert"][ev["cooldown_key"]] = ev["signal_time_ms"]
-            if not ev.get("v2"):
-                events.append({"event": "base_signal_rejected_by_v2", "side": ev["side"],
+            if not ev.get("v3", ev.get("v2")):
+                events.append({"event": "base_signal_rejected_by_v3", "side": ev["side"],
                                "c2_open_utc": ev["c2_open_utc"], "reason": ev.get("reject_reason")})
                 continue
             if st.get("active_trade"):
@@ -241,17 +325,40 @@ class Scanner:
                                "c2_open_utc": ev["c2_open_utc"]})
                 continue
 
+            # Checked on every entry, including the same bar/scan in which the latest loss closed.
+            signal_time = ev["signal_time_ms"]
+            if self._daily_cap_hit(signal_time) or self._daily_cap_hit(now):
+                when = now if self._daily_cap_hit(now) else signal_time
+                events.append({"event": "v2_skipped_daily_loss_cap", "side": ev["side"],
+                               "c2_open_utc": ev["c2_open_utc"],
+                               "daily_losses_today": self.store.get_daily_losses(when),
+                               "max_daily_losses": self.s.max_daily_losses})
+                continue
+            paused = self._entries_paused(signal_time) or self._entries_paused(now)
+            if paused in ("daily_r_cap", "weekly_r_cap"):
+                caps = self._r_caps(signal_time)
+                events.append({"event": "v3_skipped_" + paused, "side": ev["side"],
+                               "c2_open_utc": ev["c2_open_utc"], "daily_r": caps["daily_r"],
+                               "weekly_r": caps["weekly_r"]})
+                continue
+
             bal = float(st.get("balance", self.s.account_balance))
             sz = self.sizing(ev["risk"])
             trade = new_trade_state(ev["side"], ev["entry"], ev["initial_sl"], c2["t"] + MIN_MS)
+            trade_no, trade_day = self.store.next_trade_number(ev["signal_time_ms"])
             trade.update(
+                trade_no=trade_no,
+                trade_day_ist=trade_day,
+                max_hold_est_ms=max_hold_estimate_ms(ev["signal_time_ms"], self.s.hold_bars),
+                level_age_h=ev.get("level_age_h"),
+                dd_throttle_active=sz.get("dd_throttle_active", False),
                 level=ev["level"],
                 level_hour_utc=ev["level_hour_utc"],
                 c2_open_ms=c2["t"],
                 opened_at_ms=ev["signal_time_ms"],
                 opened_at_utc=iso(ev["signal_time_ms"]),
-                expires_at_ms=ev["signal_time_ms"] + 24 * 60 * MIN_MS,
-                expires_at_utc=iso(ev["signal_time_ms"] + 24 * 60 * MIN_MS),
+                expires_at_ms=max_hold_estimate_ms(ev["signal_time_ms"], self.s.hold_bars),
+                expires_at_utc=iso(max_hold_estimate_ms(ev["signal_time_ms"], self.s.hold_bars)),
                 lot_size=sz["lot_size"],
                 oz=sz["oz"],
                 actual_risk_usd=sz["actual_risk_usd"],
@@ -265,14 +372,22 @@ class Scanner:
             rec = {"side": ev["side"], "entry": ev["entry"], "initial_sl": round(ev["initial_sl"], 3),
                    "risk": round(ev["risk"], 2), "lot_size": sz["lot_size"], "level": ev["level"],
                    "daily_trend": ev.get("daily_trend"), "signal_utc": iso(ev["signal_time_ms"])}
-            if age_min > self.s.stale_alert_minutes:
+            delayed_exit = False
+            if (age_min > self.s.stale_alert_minutes and self.s.data_provider == "twelvedata"
+                    and age_min <= self.s.twelvedata_stale_alert_minutes):
+                # Only extend the alert window if the trade has not already exited.
+                probe = dict(trade)
+                delayed_exit = self._advance(probe, m1, ctx) is not None
+                extended = not delayed_exit
+            else:
+                extended = False
+            if age_min > self.s.stale_alert_minutes and not extended:
                 rec["alert"] = "suppressed_stale_catchup"
+                if delayed_exit:
+                    trade["suppress_alerts"] = True
                 events.append({"event": "v2_signal_stale_not_pushed", **rec})
             else:
-                msg = dict(ev, lot_size=sz["lot_size"], actual_risk_usd=sz["actual_risk_usd"],
-                           risk_pct=self.s.risk_pct, balance=bal, trail_trigger_r=self.s.trail_trigger_r)
-                title, body, headers = nt.signal_message(msg)
-                sent = self.notifier.send(title, body, headers)
+                sent = self._send(al.new_trade_message(trade), "urgent")
                 rec["alert"] = sent
                 signal_fired = True
                 events.append({"event": "v2_signal", **rec})
@@ -287,6 +402,11 @@ class Scanner:
             summary["latest_evaluation"] = {k: v for k, v in last_ev.items() if k not in ("c1", "c2")}
         summary["signal_fired"] = signal_fired
         summary["events"] = events
+        summary["daily_losses_today"] = self.store.get_daily_losses(now)
+        summary["max_daily_losses"] = self.s.max_daily_losses
+        summary["daily_loss_cap_hit"] = self._daily_cap_hit(now)
+        summary.update(self._r_caps(now))
+        summary["dd_throttle_active"] = self.dd_throttle_active()
         summary["active_trade"] = st.get("active_trade")
         summary["evaluated_bars"] = len(todo)
         summary["account"] = self.account_summary()
@@ -299,20 +419,17 @@ class Scanner:
     def _trail_notify(self, trade: dict, was_active: bool, events: list) -> None:
         if not trade.get("trail_active"):
             return
-        risk = trade["risk"]
         last_notified = trade.get("last_notified_sl")
         if not was_active or last_notified is None:
-            notify = True
+            notify = True  # trail just turned on at +4.5R
         else:
-            improved = (last_notified - trade["current_sl"]) if trade["side"] == "SHORT" \
-                else (trade["current_sl"] - last_notified)
-            notify = improved >= self.s.trail_notify_step_r * risk - 1e-9
+            improved = (last_notified - trade["current_sl"]) if trade["side"] == "SHORT"                 else (trade["current_sl"] - last_notified)
+            notify = improved >= self.s.trail_alert_min_points - 1e-9
         if not notify:
             return
         trade["last_notified_sl"] = trade["current_sl"]
         ev = {"event": "trail_sl_moved" if was_active else "trail_activated", "side": trade["side"],
               "current_sl": round(trade["current_sl"], 3), "best_price": round(trade["best_price"], 3)}
-        if self.s.notify_on_trail:
-            title, body, headers = nt.trail_message(trade)
-            ev["notification"] = self.notifier.send(title, body, headers)
+        if self.s.notify_on_trail and not trade.get("suppress_alerts"):
+            ev["notification"] = self._send(al.move_sl_message(trade), "urgent")
         events.append(ev)

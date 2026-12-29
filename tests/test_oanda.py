@@ -264,7 +264,7 @@ def test_scan_end_to_end_with_mocked_oanda_fires_v2_short(tmp_path, monkeypatch)
     j = r.json()
     assert j["data_provider"] == "oanda" and j["symbol"] == "XAU_USD"
     assert sorted(set(fake.calls)) == ["D", "H1", "H4", "M1"]
-    assert j["candles"]["m1_closed"] == M1_BARS  # capped at 1600, forming candle dropped
+    assert j["candles"]["m1_closed"] == len(fake.data["M1"])  # fake has fewer bars than M1_BARS
     assert j["latest_closed_1m_utc"] is not None and j["price"] == pytest.approx(m1[-1]["c"])
     assert j["signal_fired"] is True, j
     assert j["daily_trend"] == "BEARISH"
@@ -274,7 +274,7 @@ def test_scan_end_to_end_with_mocked_oanda_fires_v2_short(tmp_path, monkeypatch)
     assert tr["initial_sl"] == pytest.approx(2010 * 1.0018)
     posts = [json.loads(p["data"]) for p in session.posts]
     assert len(posts) == 1
-    assert posts[0]["title"] == "🔴 Gold Wick Sniper v2 · SELL"
+    assert posts[0]["title"] == "🔴 SELL — Trade 1 of 08-12-26"
 
 
 def test_scan_with_oanda_401_returns_502_with_clear_error(tmp_path, monkeypatch):

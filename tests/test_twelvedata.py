@@ -308,12 +308,12 @@ def test_scan_end_to_end_fires_v2_short(tmp_path, monkeypatch):
     assert r.status_code == 200, r.text
     j = r.json()
     assert j["data_provider"] == "twelvedata" and j["symbol"] == "XAU/USD"
-    assert j["candles"]["m1_closed"] == M1_BARS
+    assert j["candles"]["m1_closed"] == len(fake.data["1min"])
     assert j["price"] == pytest.approx(m1[-1]["c"])
     assert j["signal_fired"] is True, j
     assert j["active_trade"]["side"] == "SHORT"
     posts = [json.loads(p["data"]) for p in session.posts]
-    assert len(posts) == 1 and posts[0]["title"] == "\U0001F534 Gold Wick Sniper v2 \u00b7 SELL"
+    assert len(posts) == 1 and posts[0]["title"] == "\U0001F534 SELL \u2014 Trade 1 of 08-12-26"
 
 
 def test_throttle_and_force_bypass(tmp_path, monkeypatch):

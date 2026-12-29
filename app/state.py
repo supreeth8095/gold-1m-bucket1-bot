@@ -11,10 +11,30 @@ import logging
 import os
 import tempfile
 import threading
+from datetime import date, datetime, timezone
 
 log = logging.getLogger("wicksniper.state")
 
-STATE_VERSION = 2
+STATE_VERSION = 3
+
+
+def utc_date_str(value) -> str:
+    """UTC calendar date of a datetime, date, epoch-millisecond number or ISO string."""
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return dt.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) == 10:
+            return date.fromisoformat(text).isoformat()
+        if text.endswith(" UTC"):
+            text = text[:-4] + "+00:00"
+        return utc_date_str(datetime.fromisoformat(text.replace("Z", "+00:00")))
+    raise TypeError("Unsupported UTC time: %r" % (value,))
 
 
 def empty_state(account_balance: float = 5000.0) -> dict:
@@ -33,7 +53,11 @@ def empty_state(account_balance: float = 5000.0) -> dict:
         "recent_signals": [],
         "daily_trend": None,
         "last_scan_epoch": None,     # epoch seconds when the last real scan finished (scan throttle)
+        "daily_losses_date_utc": None,  # UTC date on which the counted losing trades closed
+        "daily_losses_count": 0,
         "api_usage": {},             # {"date": "YYYY-MM-DD" (UTC), "calls": n} Twelve Data credit counter
+        "closed_results": [],        # v3: [{"t": exit close ms, "r": net R}] for the -2R/day and -5R/week stops
+        "trade_seq": {},             # v3: {"date_ist": "DD-MM-YY", "count": n} trade numbering per IST day
     }
 
 
@@ -50,7 +74,12 @@ class StateStore:
             if os.path.exists(self.path):
                 with open(self.path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                if isinstance(data, dict) and data.get("version") == STATE_VERSION:
+                if isinstance(data, dict) and data.get("version") == 2:
+                    # Upgrade a v2 state file in place: keep balance, open trade, cooldowns, loss count.
+                    st.update(data)
+                    st["version"] = STATE_VERSION
+                    log.info("Upgraded v2 state from %s to v3", self.path)
+                elif isinstance(data, dict) and data.get("version") == STATE_VERSION:
                     st.update(data)
                     log.info("Loaded state from %s", self.path)
                 else:
@@ -83,6 +112,24 @@ class StateStore:
         self.save()
         return {"balance": st["balance"], "peak_balance": st["peak_balance"]}
 
+    # ------------------------------------------------------------------ daily loss cap (UTC close day)
+    def get_daily_losses(self, now_utc) -> int:
+        if self.state.get("daily_losses_date_utc") == utc_date_str(now_utc):
+            return int(self.state.get("daily_losses_count") or 0)
+        return 0
+
+    def record_closed_trade_outcome(self, close_time_utc, pnl_r: float) -> int:
+        """Count a losing trade on the UTC day it closed. Wins and breakeven trades do not count."""
+        if pnl_r < 0:
+            day = utc_date_str(close_time_utc)
+            if self.state.get("daily_losses_date_utc") == day:
+                self.state["daily_losses_count"] = int(self.state.get("daily_losses_count") or 0) + 1
+            else:
+                self.state["daily_losses_date_utc"] = day
+                self.state["daily_losses_count"] = 1
+            self.save()
+        return self.get_daily_losses(close_time_utc)
+
     # ------------------------------------------------------------------ Twelve Data credit counter
     def api_calls_today(self, utc_date: str) -> int:
         usage = self.state.get("api_usage") or {}
@@ -94,3 +141,33 @@ class StateStore:
         self.state["api_usage"] = {"date": utc_date, "calls": calls}
         self.save()
         return calls
+
+    # ------------------------------------------------------------------ v3: closed results (R) ledger
+    def record_closed_result(self, close_ms: int, net_r: float) -> None:
+        led = list(self.state.get("closed_results") or [])
+        led.append({"t": int(close_ms), "r": float(net_r)})
+        cutoff = int(close_ms) - 21 * 86_400_000
+        self.state["closed_results"] = [x for x in led if int(x["t"]) >= cutoff][-500:]
+
+    def r_sums(self, when_ms: int) -> tuple[float, float]:
+        """(net R closed on the UTC day of when_ms, net R closed in the UTC week (Mon start) of when_ms)."""
+        day = int(when_ms) // 86_400_000
+        wk = (day + 3) // 7
+        d_r = w_r = 0.0
+        for x in self.state.get("closed_results") or []:
+            xd = int(x["t"]) // 86_400_000
+            if xd == day:
+                d_r += float(x["r"])
+            if (xd + 3) // 7 == wk:
+                w_r += float(x["r"])
+        return d_r, w_r
+
+    # ------------------------------------------------------------------ v3: trade numbering per IST day
+    def next_trade_number(self, opened_ms: int) -> tuple[int, str]:
+        from datetime import timedelta
+        ist = timezone(timedelta(hours=5, minutes=30))
+        d = datetime.fromtimestamp(opened_ms / 1000, tz=ist).strftime("%d-%m-%y")
+        seq = self.state.get("trade_seq") or {}
+        n = int(seq.get("count", 0)) + 1 if seq.get("date_ist") == d else 1
+        self.state["trade_seq"] = {"date_ist": d, "count": n}
+        return n, d

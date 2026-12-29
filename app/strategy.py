@@ -24,7 +24,12 @@ DAY_MS = 24 * HOUR_MS
 WICK_MIN = 0.25
 LEVEL_LOOKBACK = 24
 COOLDOWN_MIN = 30
-HOLD_BARS = 24 * 60  # 1440 one-minute bars of market time (backtest hold_mode="bars")
+HOLD_BARS = 72 * 60  # v3: 4,320 one-minute bars of market time (72h max hold)
+DEAD_TRADE_BARS = 18 * 60  # v3: 1,080 one-minute bars (~18h market time)
+DEAD_TRADE_MFE_R = 1.0     # v3: dead if best favourable excursion is still below +1.0R
+ATR_TRAIL_MULT = 2.0      # v3: chandelier distance = 2.0 x 4H ATR(14)
+MAX_LEVEL_AGE_H = 3       # v3: only 1H levels <= 3 hours old
+SHORT_MIN_ADX = 25.0      # v3: shorts need daily ADX(14) >= 25
 
 # ---- v2 defaults (overridable through Settings / environment variables)
 TOUCH_ZONE_PCT = 0.0012   # c1 may reach 0.12% of the level on the near side
@@ -32,7 +37,7 @@ SL_BUFFER_PCT = 0.0018    # SL = level +/- 0.18% of the level (also the far side
 MIN_RISK_USD = 1.0
 MIN_RISK_PCT = 0.0005
 MAX_RISK_USD = 20.0       # skip signals whose initial risk is above $20 per oz
-TRAIL_TRIGGER_R = 3.0     # start trailing once price is +3R in favour
+TRAIL_TRIGGER_R = 4.5     # v3: start the 4H-ATR chandelier trail once price is +4.5R in favour
 TRAIL_DIST_R = 1.0        # trail SL stays 1R behind the best price
 TRAIL_NOTIFY_STEP_R = 0.5 # push an SL-moved alert only when SL improves by >= 0.5R
 SPREAD_USD = 0.32
@@ -108,6 +113,55 @@ def _lower_bound(arr: list[int], x: int) -> int:
     return lo
 
 
+def wilder_atr(candles: list[dict], n: int = 14) -> list[float]:
+    """Wilder ATR == pandas tr.ewm(alpha=1/n, adjust=False).mean() (first TR = high - low)."""
+    if not candles:
+        return []
+    trs = []
+    for i, b in enumerate(candles):
+        if i == 0:
+            trs.append(b["h"] - b["l"])
+        else:
+            pc = candles[i - 1]["c"]
+            trs.append(max(b["h"] - b["l"], abs(b["h"] - pc), abs(b["l"] - pc)))
+    a = 1.0 / n
+    out = [trs[0]]
+    for x in trs[1:]:
+        out.append(a * x + (1.0 - a) * out[-1])
+    return out
+
+
+def adx(candles: list[dict], n: int = 14) -> list[float]:
+    """Wilder ADX(n), same formula as the Round 3 backtest (v2_12y_r3_lib.build_features)."""
+    if not candles:
+        return []
+    m = len(candles)
+    plus_dm = [0.0] * m
+    minus_dm = [0.0] * m
+    for i in range(1, m):
+        up = candles[i]["h"] - candles[i - 1]["h"]
+        dn = candles[i - 1]["l"] - candles[i]["l"]
+        plus_dm[i] = up if (up > dn and up > 0) else 0.0
+        minus_dm[i] = dn if (dn > up and dn > 0) else 0.0
+    atr = wilder_atr(candles, n)
+    a = 1.0 / n
+
+    def smooth(vals):
+        out = [vals[0]]
+        for x in vals[1:]:
+            out.append(a * x + (1.0 - a) * out[-1])
+        return out
+
+    sp = smooth(plus_dm)
+    sm = smooth(minus_dm)
+    dx = []
+    for i in range(m):
+        pdi = 100.0 * sp[i] / max(atr[i], 1e-9)
+        mdi = 100.0 * sm[i] / max(atr[i], 1e-9)
+        dx.append(100.0 * abs(pdi - mdi) / max(pdi + mdi, 1e-9))
+    return smooth(dx)
+
+
 class V2Params:
     """Strategy parameters (defaults = the approved v2 rules)."""
 
@@ -145,6 +199,9 @@ class MarketContext:
         closes_d = [b["c"] for b in self.d1]
         self.d_ema20 = ema(closes_d, 20)
         self.d_ema50 = ema(closes_d, 50)
+        self.d_ema200 = ema(closes_d, 200)
+        self.d_adx14 = adx(self.d1, 14)
+        self.h4_atr14 = wilder_atr(self.h4, 14)
 
     def index_of(self, open_ms: int) -> int | None:
         i = _lower_bound(self.m1_t, open_ms)
@@ -163,6 +220,26 @@ class MarketContext:
         trend = "BULLISH" if e20 > e50 else ("BEARISH" if e20 < e50 else "FLAT")
         return {"daily_trend": trend, "d_ema20": round(e20, 3), "d_ema50": round(e50, 3),
                 "daily_bar_utc": iso(self.d1_t[di]), "daily_bars": di + 1}
+
+    def daily_regime_at(self, signal_time_ms: int) -> dict:
+        """v3 daily features of the last closed Mon-Fri daily candle before the signal's UTC date
+        (same index as daily_trend_at == backtest di)."""
+        day = (signal_time_ms // DAY_MS) * DAY_MS
+        di = _lower_bound(self.d1_t, day) - 1
+        if di < 0:
+            return {"di": -1}
+        out = {"di": di, "d_close": self.d1[di]["c"], "d_ema20": self.d_ema20[di], "d_ema50": self.d_ema50[di],
+               "d_ema200": self.d_ema200[di], "d_adx14": self.d_adx14[di], "d_bars": di + 1}
+        out["d_ema50_slope5"] = (self.d_ema50[di] - self.d_ema50[di - 5]) if di >= 5 else None
+        return out
+
+    def atr4h_at(self, bar_open_ms: int) -> float | None:
+        """4H ATR(14) of the last 4H candle closed at or before the 1M bar's open
+        (== backtest searchsorted(h4_close, ts, 'right') - 1)."""
+        fi = _lower_bound(self.h4_t, bar_open_ms - H4_MS + 1) - 1
+        if fi < 0:
+            return None
+        return self.h4_atr14[fi]
 
     def latest_daily_trend(self, now_ms: int) -> dict:
         return self.daily_trend_at(now_ms)
@@ -263,6 +340,9 @@ def evaluate_c2(ctx: MarketContext, i: int, last_alert: dict, skip_dates: set[st
         return res
 
     level_hour = ctx.h1_t[k]
+    # level age in 1H bars: 1 = the 1H candle right before c1's hour (backtest level_age_h)
+    res["level_age_h"] = nc - k
+    level_hour = ctx.h1_t[k]
     res.update(
         status="base_signal",
         level=L,
@@ -343,13 +423,58 @@ def evaluate_c2(ctx: MarketContext, i: int, last_alert: dict, skip_dates: set[st
     if p.max_risk_usd and risk > p.max_risk_usd:
         reasons.append("risk $%.2f > max $%.2f (SL cap)" % (risk, p.max_risk_usd))
 
+    # ---- v3 filters (Final Champion)
+    v3_reasons = v3_entry_filters(ctx, res, side, close_dt.hour)
+    reasons.extend(v3_reasons)
+
     res["v2"] = not reasons
+    res["v3"] = not reasons
     if reasons:
         res["reject_reason"] = "; ".join(reasons)
     return res
 
 
-# ------------------------------------------------------------------ trade management (trailing SL)
+def v3_entry_filters(ctx: "MarketContext", res: dict, side: str, signal_hour: int) -> list[str]:
+    """Final Champion entry filters. Returns rejection reasons (empty = allowed)."""
+    reasons: list[str] = []
+    short = side == "SHORT"
+    sgn = -1.0 if short else 1.0
+    age = res.get("level_age_h")
+    if age is None or age < 1 or age > MAX_LEVEL_AGE_H:
+        reasons.append("1H level is %s hours old (max %d)" % (age, MAX_LEVEL_AGE_H))
+    if signal_hour in (10, 11):
+        reasons.append("UTC hour %d skipped (10:00-11:59 UTC lull)" % signal_hour)
+    g = ctx.daily_regime_at(res["signal_time_ms"])
+    if g.get("di", -1) < 0:
+        reasons.append("not enough daily history")
+        return reasons
+    c, e20, e50, e200 = g["d_close"], g["d_ema20"], g["d_ema50"], g["d_ema200"]
+    slope = g["d_ema50_slope5"]
+    stack = (c < e20 < e50) if short else (c > e20 > e50)
+    res.update(d_close=round(c, 3), d_ema200=round(e200, 3), d_adx14=round(g["d_adx14"], 2),
+               d_ema50_slope5=None if slope is None else round(slope, 4), daily_stack_ok=stack,
+               daily_bars_used=g["d_bars"])
+    if not stack:
+        reasons.append("Daily strict stack not in %s direction (close %.2f, EMA20 %.2f, EMA50 %.2f)"
+                       % (side, c, e20, e50))
+    slope_ok = slope is not None and sgn * slope > 0
+    res["daily_slope_ok"] = slope_ok
+    if not slope_ok:
+        reasons.append("Daily EMA50 5-day slope not in %s direction" % side)
+    if short:
+        below = c < e200
+        strong = g["d_adx14"] >= SHORT_MIN_ADX
+        res.update(short_below_ema200=below, short_adx_ok=strong)
+        if not below:
+            reasons.append("SHORT blocked: daily close %.2f is not below daily EMA200 %.2f" % (c, e200))
+        if not strong:
+            reasons.append("SHORT blocked: daily ADX %.1f < %.0f" % (g["d_adx14"], SHORT_MIN_ADX))
+        if g["d_bars"] < 200:
+            reasons.append("SHORT blocked: only %d daily bars (EMA200 needs ~200+)" % g["d_bars"])
+    return reasons
+
+
+# ------------------------------------------------------------------ trade management (v3 exits)
 def new_trade_state(side: str, entry: float, initial_sl: float, entry_bar_ms: int) -> dict:
     risk = abs(entry - initial_sl)
     sgn = -1.0 if side == "SHORT" else 1.0
@@ -365,16 +490,44 @@ def new_trade_state(side: str, entry: float, initial_sl: float, entry_bar_ms: in
         "entry_bar_ms": entry_bar_ms,
         "bars_checked": 0,
         "last_checked_open_ms": None,
+        "mfe_r": 0.0,
     }
 
 
-def advance_trade(trade: dict, m1: list[dict], last_closed_open_ms: int | None = None,
-                  trail_trigger_r: float = TRAIL_TRIGGER_R, trail_dist_r: float = TRAIL_DIST_R) -> dict | None:
-    """Process newly closed 1M bars for an open trade, updating the trade dict in place.
+def market_minutes_between(a_ms: int, b_ms: int) -> int:
+    """Approximate number of 1-minute market bars with open time in [a_ms, b_ms).
+    Gold trades Sun 22:00 UTC -> Fri 22:00 UTC (winter; 21:00 in summer). Used only to estimate
+    bars that fell out of the fetched 1M window after a long outage."""
+    if b_ms <= a_ms:
+        return 0
+    total = 0
+    t = a_ms - (a_ms % MIN_MS)
+    while t < b_ms:
+        dt = datetime.fromtimestamp(t / 1000, tz=timezone.utc)
+        wd, hr = dt.weekday(), dt.hour
+        closed = wd == 5 or (wd == 4 and hr >= 22) or (wd == 6 and hr < 22)
+        if not closed and t >= a_ms:
+            total += 1
+        t += MIN_MS
+    return total
 
-    Conservative order on every bar: (1) check current_sl hit first, (2) update best_price,
-    (3) once best is >= +3R, activate the trail and ratchet SL to best -/+ 1R (never backwards).
-    After HOLD_BARS (1440) bars without a stop hit, exit at that bar's close (TIME).
+
+def advance_trade(trade: dict, m1: list[dict], last_closed_open_ms: int | None = None,
+                  trail_trigger_r: float = TRAIL_TRIGGER_R, trail_dist_r: float = TRAIL_DIST_R,
+                  atr4h_fn=None, atr_mult: float = ATR_TRAIL_MULT, hold_bars: int = HOLD_BARS,
+                  dead_bars: int = DEAD_TRADE_BARS, dead_mfe_r: float = DEAD_TRADE_MFE_R) -> dict | None:
+    """Process newly closed 1M bars for an open v3 trade, updating the trade dict in place.
+
+    Same conservative order as the Round 4 backtest on every bar:
+      (1) check current_sl first (gap beyond SL fills at the open),
+      (2) update best_price / MFE,
+      (3) once MFE >= +4.5R, activate the chandelier trail: SL = best -/+ atr_mult x 4H ATR(14)
+          of the last closed 4H candle (only tightens). If ATR is unavailable, fall back to
+          trail_dist_r x risk like the backtest,
+      (4) dead-trade stop: at >= 1,080 bars, if MFE never reached +1.0R, exit at the bar close,
+      (5) 4,320 bars (72h of market time) max hold: exit at the bar close.
+    Bar counting uses the fetched 1M bars (market bars), so missed scans are caught up; bars that
+    fell out of the fetched window are estimated from elapsed market minutes.
     Returns exit info dict when the trade closed, else None.
     """
     short = trade["side"] == "SHORT"
@@ -383,14 +536,18 @@ def advance_trade(trade: dict, m1: list[dict], last_closed_open_ms: int | None =
     if trade.get("last_checked_open_ms") is not None:
         start_ms = max(start_ms, trade["last_checked_open_ms"] + 1)
     start = bisect_left_t(m1, start_ms)
+    if m1 and start < len(m1) and m1[start]["t"] > start_ms and m1[0]["t"] > start_ms:
+        # the window no longer reaches back to the next bar we need: estimate the lost bars
+        lost = market_minutes_between(start_ms, m1[0]["t"])
+        if lost > 0:
+            trade["bars_checked"] = trade.get("bars_checked", 0) + lost
+            trade["bars_estimated"] = trade.get("bars_estimated", 0) + lost
     stop = len(m1) if last_closed_open_ms is None else bisect_left_t(m1, last_closed_open_ms + 1)
     for idx in range(start, stop):
         b = m1[idx]
         if b["t"] < trade["entry_bar_ms"]:
             continue
         n = trade.get("bars_checked", 0) + 1
-        if n > HOLD_BARS:
-            break
         sl = trade["current_sl"]
         hit = b["h"] >= sl if short else b["l"] <= sl
         trade["bars_checked"] = n
@@ -407,15 +564,42 @@ def advance_trade(trade: dict, m1: list[dict], last_closed_open_ms: int | None =
         else:
             trade["best_price"] = max(trade["best_price"], b["h"])
             fav = trade["best_price"] - entry
+        if risk:
+            trade["mfe_r"] = max(float(trade.get("mfe_r", 0.0)), fav / risk)
         if fav >= trail_trigger_r * risk - 1e-9:
             trade["trail_active"] = True
-            if short:
-                trade["current_sl"] = min(trade["current_sl"], trade["best_price"] + trail_dist_r * risk)
+            atr = atr4h_fn(b["t"]) if atr4h_fn is not None else None
+            if atr is not None and atr == atr and atr > 0:
+                dist = atr_mult * atr
+                trade["trail_atr4h"] = round(atr, 4)
             else:
-                trade["current_sl"] = max(trade["current_sl"], trade["best_price"] - trail_dist_r * risk)
-        if n >= HOLD_BARS:
+                dist = trail_dist_r * risk
+            trade["trail_dist"] = round(dist, 4)
+            if short:
+                trade["current_sl"] = min(trade["current_sl"], trade["best_price"] + dist)
+            else:
+                trade["current_sl"] = max(trade["current_sl"], trade["best_price"] - dist)
+        if dead_bars and n >= dead_bars and fav < dead_mfe_r * risk - 1e-9:
+            return {"result": "DEAD", "exit_price": b["c"], "exit_bar_ms": b["t"], "bars_held": n}
+        if n >= hold_bars:
             return {"result": "TIME", "exit_price": b["c"], "exit_bar_ms": b["t"], "bars_held": n}
     return None
+
+
+def max_hold_estimate_ms(entry_ms: int, hold_bars: int = HOLD_BARS) -> int:
+    """Wall-clock estimate of when the 72h (market-bar) max hold ends, skipping the weekend close."""
+    left = hold_bars
+    t = entry_ms - (entry_ms % MIN_MS)
+    guard = 0
+    while left > 0 and guard < 20000:
+        dt = datetime.fromtimestamp(t / 1000, tz=timezone.utc)
+        wd, hr = dt.weekday(), dt.hour
+        closed = wd == 5 or (wd == 4 and hr >= 22) or (wd == 6 and hr < 22)
+        if not closed:
+            left -= 1
+        t += MIN_MS
+        guard += 1
+    return t
 
 
 def profit_r(side: str, entry: float, px: float, risk: float) -> float:

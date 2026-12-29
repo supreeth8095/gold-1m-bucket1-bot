@@ -39,7 +39,7 @@ def test_v2_short_signal_scaled_zone_and_sl():
     assert ev["entry"] == 2003.5
     assert ev["initial_sl"] == pytest.approx(2010.0 * 1.0018)
     assert ev["risk"] == pytest.approx(2010.0 * 1.0018 - 2003.5)
-    assert ev["trail_trigger_price"] == pytest.approx(2003.5 - 3 * ev["risk"])
+    assert ev["trail_trigger_price"] == pytest.approx(2003.5 - 4.5 * ev["risk"])
     assert ev["daily_trend"] == "BEARISH"
     assert ev["trend_4h"] == "DOWN" and ev["prev1h_color"] == "RED"
 
@@ -50,7 +50,7 @@ def test_v2_long_signal_scaled_sl():
     assert ev["side"] == "LONG" and ev["v2"] is True, ev
     assert ev["level"] == 1990.0
     assert ev["initial_sl"] == pytest.approx(1990.0 * (1 - 0.0018))
-    assert ev["trail_trigger_price"] == pytest.approx(1996.5 + 3 * ev["risk"])
+    assert ev["trail_trigger_price"] == pytest.approx(1996.5 + 4.5 * ev["risk"])
     assert ev["daily_trend"] == "BULLISH"
 
 
@@ -184,7 +184,7 @@ def test_non_consecutive_c1_c2():
     assert run(m1, h1, h4)["status"] == "c1_c2_not_consecutive"
 
 
-# ---------------- trailing stop
+# ---------------- v3 exits: 4H-ATR chandelier trail, dead trade, 72h max hold
 def _long():
     return new_trade_state("LONG", 2000.0, 1990.0, 0)  # risk 10
 
@@ -193,59 +193,72 @@ def _short():
     return new_trade_state("SHORT", 2000.0, 2010.0, 0)
 
 
-def test_trail_not_active_before_3r_and_initial_sl():
+ATR5 = lambda t: 5.0  # 4H ATR = 5 -> trail distance 10
+
+
+def test_trail_not_active_before_4_5r_and_initial_sl():
     tr = _long()
-    m1 = [bar(0, 2000, 2029, 1999, 2025)]  # +2.9R
-    assert advance_trade(tr, m1) is None
+    m1 = [bar(0, 2000, 2044, 1999, 2040)]  # +4.4R
+    assert advance_trade(tr, m1, atr4h_fn=ATR5) is None
     assert tr["trail_active"] is False and tr["current_sl"] == 1990.0
     m1.append(bar(MIN_MS, 2025, 2026, 1989, 1990))
-    ex = advance_trade(tr, m1)
+    ex = advance_trade(tr, m1, atr4h_fn=ATR5)
     assert ex["result"] == "SL" and ex["exit_price"] == 1990.0
 
 
-def test_trail_activates_at_3r_and_locks_2r():
+def test_chandelier_activates_at_4_5r():
     tr = _long()
-    m1 = [bar(0, 2000, 2030, 1999, 2028)]  # exactly +3R
-    assert advance_trade(tr, m1) is None
+    m1 = [bar(0, 2000, 2045, 1999, 2043)]  # exactly +4.5R
+    assert advance_trade(tr, m1, atr4h_fn=ATR5) is None
     assert tr["trail_active"] is True
-    assert tr["current_sl"] == pytest.approx(2020.0)  # locks +2R
-    # activation bar itself cannot stop out on the new trail (conservative: SL checked first, next bar)
-    m1.append(bar(MIN_MS, 2028, 2029, 2021, 2022))
-    assert advance_trade(tr, m1) is None
-    m1.append(bar(2 * MIN_MS, 2022, 2023, 2019, 2020))
-    ex = advance_trade(tr, m1)
-    assert ex["result"] == "TRAIL" and ex["exit_price"] == pytest.approx(2020.0)
+    assert tr["current_sl"] == pytest.approx(2045 - 10.0)
+    # activation bar itself cannot stop out on the new trail (SL checked first, next bar)
+    m1.append(bar(MIN_MS, 2043, 2044, 2036, 2037))
+    assert advance_trade(tr, m1, atr4h_fn=ATR5) is None
+    m1.append(bar(2 * MIN_MS, 2037, 2038, 2034, 2035))
+    ex = advance_trade(tr, m1, atr4h_fn=ATR5)
+    assert ex["result"] == "TRAIL" and ex["exit_price"] == pytest.approx(2035.0)
 
 
-def test_trail_ratchets_only_forward():
+def test_chandelier_ratchets_only_forward_and_follows_atr():
     tr = _long()
-    m1 = [bar(0, 2000, 2035, 1999, 2030)]      # best 2035 -> SL 2025
-    advance_trade(tr, m1)
-    assert tr["current_sl"] == pytest.approx(2025.0)
-    m1.append(bar(MIN_MS, 2030, 2032, 2026, 2027))  # pullback, best unchanged
-    advance_trade(tr, m1)
-    assert tr["current_sl"] == pytest.approx(2025.0)
-    m1.append(bar(2 * MIN_MS, 2027, 2050, 2027, 2048))  # best 2050 -> SL 2040
-    advance_trade(tr, m1)
-    assert tr["current_sl"] == pytest.approx(2040.0) and tr["best_price"] == 2050
+    m1 = [bar(0, 2000, 2050, 1999, 2048)]      # best 2050 -> SL 2040
+    advance_trade(tr, m1, atr4h_fn=ATR5)
+    assert tr["current_sl"] == pytest.approx(2040.0)
+    m1.append(bar(MIN_MS, 2048, 2049, 2041, 2042))  # pullback, best unchanged
+    advance_trade(tr, m1, atr4h_fn=ATR5)
+    assert tr["current_sl"] == pytest.approx(2040.0)
+    # ATR widens to 8 (distance 16): candidate 2060-16 = 2044 > 2040 -> SL tightens to 2044
+    m1.append(bar(2 * MIN_MS, 2042, 2060, 2042, 2058))
+    advance_trade(tr, m1, atr4h_fn=lambda t: 8.0)
+    assert tr["current_sl"] == pytest.approx(2044.0)
+    # ATR widens to 20: candidate 2062-40 = 2022 < 2044 -> SL never loosens
+    m1.append(bar(3 * MIN_MS, 2058, 2062, 2050, 2060))
+    advance_trade(tr, m1, atr4h_fn=lambda t: 20.0)
+    assert tr["current_sl"] == pytest.approx(2044.0) and tr["best_price"] == 2062
 
 
-def test_trail_short_side():
+def test_chandelier_short_side():
     tr = _short()
-    m1 = [bar(0, 2000, 2001, 1965, 1970)]  # +3.5R -> SL = 1965 + 10 = 1975
-    advance_trade(tr, m1)
-    assert tr["trail_active"] and tr["current_sl"] == pytest.approx(1975.0)
-    m1.append(bar(MIN_MS, 1970, 1976, 1969, 1975))
-    ex = advance_trade(tr, m1)
-    assert ex["result"] == "TRAIL" and ex["exit_price"] == pytest.approx(1975.0)
+    m1 = [bar(0, 2000, 2001, 1950, 1955)]  # +5R -> SL = 1950 + 10 = 1960
+    advance_trade(tr, m1, atr4h_fn=ATR5)
+    assert tr["trail_active"] and tr["current_sl"] == pytest.approx(1960.0)
+    m1.append(bar(MIN_MS, 1955, 1961, 1954, 1960))
+    ex = advance_trade(tr, m1, atr4h_fn=ATR5)
+    assert ex["result"] == "TRAIL" and ex["exit_price"] == pytest.approx(1960.0)
+
+
+def test_fallback_to_1r_trail_when_atr_missing():
+    tr = _long()
+    advance_trade(tr, [bar(0, 2000, 2045, 1999, 2043)])
+    assert tr["trail_active"] and tr["current_sl"] == pytest.approx(2035.0)
 
 
 def test_stop_checked_before_best_update_same_bar():
     tr = _long()
-    advance_trade(tr, [bar(0, 2000, 2030, 1999, 2028)])  # SL -> 2020
-    # bar trades down to 2019 (trail hit) and up to 2060: must exit at trail, not ratchet
-    ex = advance_trade(tr, [bar(0, 2000, 2030, 1999, 2028), bar(MIN_MS, 2028, 2060, 2019, 2050)])
-    assert ex["result"] == "TRAIL" and ex["exit_price"] == pytest.approx(2020.0)
+    advance_trade(tr, [bar(0, 2000, 2045, 1999, 2043)], atr4h_fn=ATR5)  # SL -> 2035
+    ex = advance_trade(tr, [bar(0, 2000, 2045, 1999, 2043), bar(MIN_MS, 2043, 2080, 2034, 2070)], atr4h_fn=ATR5)
+    assert ex["result"] == "TRAIL" and ex["exit_price"] == pytest.approx(2035.0)
 
 
 def test_gap_beyond_stop_fills_at_open():
@@ -257,11 +270,11 @@ def test_gap_beyond_stop_fills_at_open():
 def test_incremental_equals_full_replay():
     bars = [bar(k * MIN_MS, 2000 + k * 0.5, 2001 + k * 0.5, 1999.5 + k * 0.5, 2000.5 + k * 0.5) for k in range(120)]
     full = _long()
-    ex_full = advance_trade(full, bars)
+    ex_full = advance_trade(full, bars, atr4h_fn=ATR5)
     inc = _long()
     ex_inc = None
     for k in range(len(bars)):
-        ex_inc = advance_trade(inc, bars[: k + 1])
+        ex_inc = advance_trade(inc, bars[: k + 1], atr4h_fn=ATR5)
         if ex_inc:
             break
     assert ex_full == ex_inc
@@ -269,13 +282,31 @@ def test_incremental_equals_full_replay():
         assert full[key] == inc[key]
 
 
-def test_time_exit_after_1440_bars():
+def test_dead_trade_exit_after_1080_bars_if_never_plus_1r():
     tr = _long()
-    m1 = [bar(k * MIN_MS, 2000, 2001, 1999, 2000) for k in range(1439)]
+    m1 = [bar(k * MIN_MS, 2000, 2005, 1999, 2000) for k in range(1079)]  # best +0.5R
     assert advance_trade(tr, m1) is None
-    m1.append(bar(1439 * MIN_MS, 2000, 2001, 1999, 2000.5))
+    m1.append(bar(1079 * MIN_MS, 2000, 2001, 1999, 2000.5))
     ex = advance_trade(tr, m1)
-    assert ex["result"] == "TIME" and ex["exit_price"] == 2000.5 and ex["bars_held"] == 1440
+    assert ex["result"] == "DEAD" and ex["exit_price"] == 2000.5 and ex["bars_held"] == 1080
+
+
+def test_no_dead_exit_if_plus_1r_was_reached():
+    tr = _long()
+    m1 = [bar(0, 2000, 2010, 1999, 2005)]  # +1.0R touched
+    m1 += [bar(k * MIN_MS, 2000, 2001, 1999, 2000) for k in range(1, 1200)]
+    assert advance_trade(tr, m1) is None
+    assert tr["bars_checked"] == 1200
+
+
+def test_time_exit_after_4320_bars():
+    tr = _long()
+    m1 = [bar(0, 2000, 2012, 1999, 2005)]  # reached +1R so the dead-trade stop does not apply
+    m1 += [bar(k * MIN_MS, 2000, 2001, 1999, 2000) for k in range(1, 4319)]
+    assert advance_trade(tr, m1) is None
+    m1.append(bar(4319 * MIN_MS, 2000, 2001, 1999, 2000.5))
+    ex = advance_trade(tr, m1)
+    assert ex["result"] == "TIME" and ex["exit_price"] == 2000.5 and ex["bars_held"] == 4320
 
 
 def test_bars_before_entry_ignored():
