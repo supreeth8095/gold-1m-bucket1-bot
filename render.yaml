@@ -70,3 +70,10 @@ services:
         value: "5.0"
       - key: DD_THROTTLE
         value: "false"
+      # Optional: Range (sideways-market) strategy defaults (no Render change required)
+      - key: RANGE_ENABLED
+        value: "true"
+      - key: RANGE_RISK_PCT
+        value: "0.5"
+      - key: RANGE_EFF12_MAX
+        value: "0.15"

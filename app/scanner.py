@@ -29,6 +29,7 @@ class Scanner:
         self.client = client
         self.notifier = notifier
         self.alarm = None  # set by main.create_app (Got it alarm)
+        self.last_fetched_data = None  # latest fetch_all payload for additive modules (0 extra credits)
         self.params = settings.params()
 
     # ------------------------------------------------------------------ helpers
@@ -159,6 +160,7 @@ class Scanner:
     # ------------------------------------------------------------------ main
     def scan(self, now: int | None = None, force: bool = False) -> dict:
         now = now_ms() if now is None else now
+        self.last_fetched_data = None
         with self.store.lock:
             gate = self._gate(now, force)
             if gate is not None:
@@ -253,6 +255,7 @@ class Scanner:
     def _scan(self, now: int) -> dict:
         st = self.store.state
         data = self.client.fetch_all(now)
+        self.last_fetched_data = data
         m1, h1, h4, d1 = data["m1"], data["h1"], data["h4"], data["d1"]
         ctx = MarketContext(m1, h1, h4, d1)
         events: list = []

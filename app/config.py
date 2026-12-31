@@ -115,6 +115,11 @@ class Settings:
     alarm_max_minutes: float = 30.0
     telegram_webhook_secret: str = ""
     telegram_webhook_mode: bool = False   # true = don't poll getUpdates (a webhook is set)
+    # Range (sideways-market) strategy (additive to v3)
+    range_enabled: bool = True
+    range_risk_pct: float = 0.5           # percent of range paper balance (0.5 = 0.5%)
+    range_eff12_max: float = 0.15         # monthly 12m efficiency cutoff (< 0.15 -> ON)
+    range_notify_regime: bool = True      # send startup + monthly flip regime alerts
 
     def params(self) -> V2Params:
         return V2Params(
@@ -217,4 +222,8 @@ class Settings:
         s.alarm_max_minutes = max(1.0, _float(e, "ALARM_MAX_MINUTES", s.alarm_max_minutes))
         s.telegram_webhook_secret = (e.get("TELEGRAM_WEBHOOK_SECRET") or "").strip()
         s.telegram_webhook_mode = _bool(e.get("TELEGRAM_WEBHOOK_MODE"), False)
+        s.range_enabled = _bool(e.get("RANGE_ENABLED"), True)
+        s.range_risk_pct = max(0.01, _float(e, "RANGE_RISK_PCT", s.range_risk_pct))
+        s.range_eff12_max = max(0.0, _float(e, "RANGE_EFF12_MAX", s.range_eff12_max))
+        s.range_notify_regime = _bool(e.get("RANGE_NOTIFY_REGIME"), True)
         return s

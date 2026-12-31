@@ -52,8 +52,9 @@ def acknowledged_text(text: str, ack_ms: int) -> str:
 def trade_key(trade: dict | None) -> str | None:
     if not trade:
         return None
-    return "%s|%s|%s" % (trade.get("trade_no"), trade.get("trade_day_ist"),
-                        trade.get("opened_at_ms") or trade.get("entry_bar_ms"))
+    prefix = (trade.get("strategy") + "|") if trade.get("strategy") else ""
+    return "%s%s|%s|%s" % (prefix, trade.get("trade_no"), trade.get("trade_day_ist"),
+                           trade.get("opened_at_ms") or trade.get("entry_bar_ms"))
 
 
 class AlarmManager:

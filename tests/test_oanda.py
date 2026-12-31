@@ -224,7 +224,7 @@ class SetupOanda:
 
 def build_oanda_app(tmp_path, fake, **env_extra):
     env = {"STATE_FILE": str(tmp_path / "state.json"), "NTFY_TOPIC": "unit-test-topic",
-           "OANDA_API_TOKEN": "practice-token"}
+           "OANDA_API_TOKEN": "practice-token", "RANGE_NOTIFY_REGIME": "false"}
     env.update(env_extra)
     settings = Settings.from_env(env)
     client = OandaClient(settings.oanda_api_token, settings.oanda_env, settings.oanda_instrument,

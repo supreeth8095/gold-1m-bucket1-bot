@@ -70,7 +70,7 @@ def plain(text: str) -> str:
 
 def new_trade_message(trade: dict) -> str:
     side = trade["side"]
-    head = ("\U0001F7E2 <b>BUY — %s</b>" if side == "LONG" else "\U0001F534 <b>SELL — %s</b>") % trade_label(trade)
+    head = ("\🟢 <b>BUY — %s</b>" if side == "LONG" else "\U0001F534 <b>SELL — %s</b>") % trade_label(trade)
     risk_usd = float(trade.get("actual_risk_usd", trade["risk"] * float(trade.get("oz", 1.0))))
     mh = trade.get("max_hold_est_ms")
     mh_txt = ist_dt(mh).strftime("%d-%m %H:%M") if mh else "-"
@@ -116,6 +116,62 @@ def close_message(trade: dict, closed: dict, pause_note: str | None = None) -> s
         lines.append(pause_note)
     lines.append(LINE)
     return chr(10).join(lines)
+
+
+def range_trade_label(trade: dict) -> str:
+    n = trade.get("trade_no")
+    d = trade.get("trade_day_ist")
+    if not n or not d:
+        opened = trade.get("opened_at_ms")
+        dt = ist_dt(opened) if opened else datetime.now(IST)
+        n = n or 1
+        d = d or dt.strftime("%d-%m-%y")
+    return "Range Trade %s of %s" % (n, d)
+
+
+def range_entry_message(trade: dict) -> str:
+    risk_usd = float(trade.get("actual_risk_usd", trade["risk"] * float(trade.get("oz", 1.0))))
+    lines = [
+        LINE,
+        "🟢 <b>BUY — %s</b>" % range_trade_label(trade),
+        "Entry: %s" % _b(_p(trade["entry"])),
+        "SL: %s (risk %s)" % (_b(_p(trade["sl"])), _b("$" + "{:,.0f}".format(round(risk_usd)))),
+        "TP: %s" % _b(_p(trade["tp"])),
+        "Lot: %s · Max hold: %s" % (_b("%.2f" % float(trade.get("lot_size", 0.01))), _b("48h")),
+    ]
+    return chr(10).join(lines)
+
+
+def range_close_message(trade: dict, closed: dict) -> str:
+    res = closed["result"]
+    label = range_trade_label(trade)
+    net_r = float(closed["net_r"])
+    pnl = float(closed["net_pnl_usd"])
+    win = pnl > 0
+    if res == "TIME":
+        head = "⌛ <b>48H LIMIT — CLOSE %s</b>" % label
+    else:
+        head = "%s <b>CLOSED — %s</b>" % ("✅" if win else "❌", label)
+    tag = " (%s)" % res if res in ("TP", "SL") else ""
+    lines = [
+        head,
+        "Exit: %s%s · %s" % (_b(_p(closed["exit_price"])), tag, _b("%s · %s" % (_r(net_r), _usd(pnl)))),
+        "Balance: %s" % _b(_usd(closed["balance_after"], signed=False)),
+        LINE,
+    ]
+    return chr(10).join(lines)
+
+
+def range_regime_message(active: bool, eff12m: float, eff12m_max: float = 0.15) -> str:
+    if active:
+        return chr(10).join([
+            "📊 <b>Range strategy ON this month</b>",
+            "Sideways market (12m eff %s &lt; %s)" % (_b("%.2f" % eff12m), _b("%.2f" % eff12m_max)),
+        ])
+    return chr(10).join([
+        "📊 <b>Range strategy OFF this month</b>",
+        "Trending market (12m eff %s &gt;= %s)" % (_b("%.2f" % eff12m), _b("%.2f" % eff12m_max)),
+    ])
 
 
 def heading(text: str) -> str:

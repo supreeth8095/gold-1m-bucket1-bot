@@ -47,7 +47,7 @@ class FakeSession:
 
 def build(tmp_path, setup=None, daily="DOWN", session=None, **overrides):
     m1, h1, h4 = setup or make_short_setup()
-    env = {"STATE_FILE": str(tmp_path / "state.json"), "NTFY_TOPIC": "unit-test-topic"}
+    env = {"STATE_FILE": str(tmp_path / "state.json"), "NTFY_TOPIC": "unit-test-topic", "RANGE_NOTIFY_REGIME": "false"}
     env.update(overrides)
     settings = Settings.from_env(env)
     client = FakeClient(m1, h1, h4, make_daily(daily))
@@ -77,7 +77,7 @@ def test_health_and_root(tmp_path):
         r = tc.get(path)
         assert r.status_code == 200
         j = r.json()
-        assert j["status"] == "running" and j["version"] == "3.1.0"
+        assert j["status"] == "running" and j["version"] == "3.2.0"
         assert "daily_trend" in j
         assert j["account"]["balance"] == 5000.0
         assert j["active_trade"] is None

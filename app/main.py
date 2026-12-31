@@ -17,6 +17,8 @@ from .market_data import MarketDataError, build_market_client
 from .alerts import AlertRouter, TelegramSender
 from .alarm import AlarmManager
 from .notifier import Notifier, ist_str
+from .range_strategy import RangeRunner
+from . import scanner as scanner_mod
 from .scanner import Scanner, now_ms
 from .state import StateStore
 from .strategy import iso
@@ -49,6 +51,7 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
     scanner = Scanner(settings, store, client, notifier)
     alarm = AlarmManager(settings, store, notifier)
     scanner.alarm = alarm
+    range_runner = RangeRunner(settings, store, client, notifier, alarm=alarm)
 
     app = FastAPI(title="Gold Wick Sniper v3 (1M Alert Bot)", version=__version__)
     app.state.settings = settings
@@ -56,6 +59,7 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
     app.state.scanner = scanner
     app.state.notifier = notifier
     app.state.alarm = alarm
+    app.state.range_runner = range_runner
 
     def check_secret(secret: str | None, header: str | None) -> None:
         if not settings.scan_secret:
@@ -102,6 +106,7 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
             "last_signal": st.get("last_signal"),
             "last_closed_trade": st.get("last_closed_trade"),
             "alarm": alarm.status(),
+            "range": range_runner.health_payload(),
         }
 
     def provider_payload() -> dict:
@@ -163,8 +168,18 @@ def create_app(settings: Settings | None = None, client=None, notifier=None, sto
         # so it also runs when the scan itself is throttled / skipped / paused (no Twelve Data credits).
         alarm_info = alarm.tick()
         result = _scan_inner(force)
-        if isinstance(result, dict) and alarm_info and alarm_info.get("status") != "telegram_not_configured":
-            result["alarm"] = alarm_info
+        # Isolated, fail-safe range strategy tick (reuses v3's fetched bars when available).
+        range_info = None
+        try:
+            range_info = range_runner.tick(scanner_mod.now_ms(), fetched=scanner.last_fetched_data)
+        except Exception as exc:
+            log.exception("Range runner unexpected error (v3 unaffected)")
+            range_info = {"status": "error", "error": str(exc)}
+        if isinstance(result, dict):
+            if alarm_info and alarm_info.get("status") != "telegram_not_configured":
+                result["alarm"] = alarm_info
+            if range_info is not None and range_info.get("status") != "disabled":
+                result["range"] = range_info
         return result
 
     def _scan_inner(force: bool = False):

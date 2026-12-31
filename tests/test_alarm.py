@@ -77,7 +77,7 @@ class Clock:
 def build(tmp_path, tg=None, setup=None, **overrides):
     m1, h1, h4 = setup or make_short_setup()
     env = {"STATE_FILE": str(tmp_path / "state.json"), "NTFY_TOPIC": "unit-test-topic",
-           "TELEGRAM_BOT_TOKEN": "TOKEN", "TELEGRAM_CHAT_ID": "42"}
+           "TELEGRAM_BOT_TOKEN": "TOKEN", "TELEGRAM_CHAT_ID": "42", "RANGE_NOTIFY_REGIME": "false"}
     env.update(overrides)
     settings = Settings.from_env(env)
     client = FakeClient(m1, h1, h4, make_daily("DOWN"))
@@ -341,7 +341,7 @@ def test_ack_only_scans_use_no_twelve_data_credits(tmp_path, monkeypatch):
     tg = FakeTG()
     env = {"STATE_FILE": str(tmp_path / "state.json"), "NTFY_TOPIC": "unit-test-topic",
            "DATA_FEED": "twelvedata", "TWELVEDATA_API_KEY": "k",
-           "TELEGRAM_BOT_TOKEN": "TOKEN", "TELEGRAM_CHAT_ID": "42"}
+           "TELEGRAM_BOT_TOKEN": "TOKEN", "TELEGRAM_CHAT_ID": "42", "RANGE_NOTIFY_REGIME": "false"}
     settings = Settings.from_env(env)
     client = TwelveDataClient(settings.twelvedata_api_key, settings.twelvedata_symbol, session=fake)
     notifier = AlertRouter(Notifier(settings.ntfy_base_url, settings.ntfy_topic, False, session=FakeSession()),

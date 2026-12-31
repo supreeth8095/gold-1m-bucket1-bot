@@ -264,7 +264,7 @@ class SetupTD:
 
 def build_td_app(tmp_path, fake, **extra):
     env = {"STATE_FILE": str(tmp_path / "state.json"), "NTFY_TOPIC": "unit-test-topic",
-           "DATA_FEED": "twelvedata", "TWELVEDATA_API_KEY": "td-secret-key"}
+           "DATA_FEED": "twelvedata", "TWELVEDATA_API_KEY": "td-secret-key", "RANGE_NOTIFY_REGIME": "false"}
     env.update(extra)
     settings = Settings.from_env(env)
     client = TwelveDataClient(settings.twelvedata_api_key, settings.twelvedata_symbol, session=fake)
